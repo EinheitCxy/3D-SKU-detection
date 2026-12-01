@@ -35,10 +35,12 @@ def test_ground_stack_area_cli_calls_da3_footprint_stage(
     calls: list[tuple[str, Path, str | None]] = []
     cache_root = str(tmp_path / "custom_masks" / "v2") if explicit_root else None
 
+    frame_map = tmp_path / "video.json" if explicit_root else None
     def run_da3_footprint(
-        dataset: str, save_root: Path, *, sam3_mask_cache_root=None, backend="da3"
+        dataset: str, save_root: Path, *, sam3_mask_cache_root=None, backend="da3", video_frame_map=None
     ) -> dict[str, object]:
         assert backend == "da3"
+        assert video_frame_map == frame_map
         calls.append((dataset, save_root, sam3_mask_cache_root))
         return {
             "success": True,
@@ -61,6 +63,7 @@ def test_ground_stack_area_cli_calls_da3_footprint_stage(
             "--save_root",
             str(save_root),
             *(["--sam3_mask_cache_root", cache_root] if explicit_root else []),
+            *(["--video-frame-map", str(frame_map)] if frame_map else []),
         ],
     )
 
@@ -673,6 +676,52 @@ def test_promptda_footprint_accepts_native_cropped_grid_with_identity_affine(tmp
     assert report["cache"]["preprocess_method"] == "promptda_native_pad14"
     assert report["cache"]["processed_size"] == [126, 126]
     assert report["value_m2"] == pytest.approx(1.5, abs=.03)
+
+
+def test_default_ground_area_and_evidence_consume_the_same_dense_surfel_grid(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from src import web_viewer_export
+    from utils import footprint_evidence
+
+    dataset, save_root, _ = make_metric_fixture(tmp_path)
+    path = save_root / dataset.name / "da3_cache" / "predictions.npz"
+    _add_camera_fields(path)
+    with np.load(path) as archive:
+        raw = dict(archive)
+    np.savez(path, **raw, images=np.zeros_like(raw["world_points"], dtype=np.uint8))
+    frame_map = dataset / "video_frames.json"
+    frame_map.write_text("{}")
+    corrected = raw["world_points"].copy()
+    corrected[..., 0] *= .8
+    extrinsic = raw["extrinsic"].copy()
+    extrinsic[:, 2, 3] += 0.25
+    geometry = stage.grid_tangents(corrected, extrinsic)
+    calls = []
+
+    def solve(cache_path, mapping, images_dir, mask_root, backend, video, *, level_rotation):
+        assert (cache_path, images_dir, backend, video) == (path, dataset / "images", "DA3", frame_map)
+        assert level_rotation[1] and set(mapping) == {"1", "2"} and mask_root.is_dir()
+        calls.append("solve")
+        return SimpleNamespace(points=corrected, extrinsic=extrinsic, geometry=geometry,
+                               report={"segments": [], "shelf_rows": {"rows": []}})
+
+    def check_evidence(**kwargs):
+        arrays = kwargs["geometry_arrays"]
+        assert arrays["world_points"] is corrected
+        assert arrays["extrinsic"] is extrinsic
+        assert np.shares_memory(arrays["depth"], geometry[2])
+        calls.append("evidence")
+        return footprint_evidence.build_shadow_evidence(**kwargs)
+
+    monkeypatch.setattr(web_viewer_export, "prepare_footprint_surfaces", solve)
+    monkeypatch.setattr(stage, "build_shadow_evidence", check_evidence)
+    result = stage.run_da3_footprint(str(dataset), save_root)
+    report = json.loads(Path(result["report_path"]).read_text())
+    assert result["success"], report["per_global_id"]
+    assert calls == ["solve", "evidence"]
+    assert report["geometry_source"]["source"] == "surfel_dense_grid"
+    assert report["evidence"]["status"] == "available"
+    assert report["value_m2"] == pytest.approx(1.2, abs=.03)
 
 
 @pytest.mark.parametrize("mutation, message", [

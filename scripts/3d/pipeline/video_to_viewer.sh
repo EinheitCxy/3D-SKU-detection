@@ -29,6 +29,7 @@ usage() {
         "Outputs:" \
         "  --save-root DIR               DA3/matching/dedup 输出根，默认 Output" \
         "  --viewer-output DIR           bundle 目录，默认 modules/viewer_web/public/data" \
+        "  --display-target PATH         可选目标陈列 JSON；启用水平占地测量" \
         "  --glb-output PATH             可选 compact GLB；默认不生成" \
         "  --glb-bake-device DEVICE      cpu（默认）或隔离后的 cuda:0" \
         "  --glb-encoder-workers N       1/2/4，默认 2" \
@@ -63,6 +64,7 @@ DETECTOR_DEVICE="cpu"
 CLASSIFIER_DEVICE="cuda:0"
 SAVE_ROOT="$PROJECT_ROOT/Output"
 VIEWER_OUTPUT="$DEFAULT_VIEWER_OUTPUT"
+DISPLAY_TARGET=""
 GLB_OUTPUT=""
 GLB_BAKE_DEVICE="cpu"
 GLB_ENCODER_WORKERS="2"
@@ -81,6 +83,7 @@ while [ "$#" -gt 0 ]; do
         --classifier-device) require_value "$@"; CLASSIFIER_DEVICE="$2"; shift 2 ;;
         --save-root) require_value "$@"; SAVE_ROOT="$2"; shift 2 ;;
         --viewer-output) require_value "$@"; VIEWER_OUTPUT="$2"; shift 2 ;;
+        --display-target) require_value "$@"; DISPLAY_TARGET="$2"; shift 2 ;;
         --glb-output) require_value "$@"; GLB_OUTPUT="$2"; shift 2 ;;
         --glb-bake-device) require_value "$@"; GLB_BAKE_DEVICE="$2"; shift 2 ;;
         --glb-encoder-workers) require_value "$@"; GLB_ENCODER_WORKERS="$2"; shift 2 ;;
@@ -104,10 +107,12 @@ done
 VIDEO="$(resolve_from_root "$VIDEO")"
 SAVE_ROOT="$(resolve_from_root "$SAVE_ROOT")"
 VIEWER_OUTPUT="$(resolve_from_root "$VIEWER_OUTPUT")"
+[ -z "$DISPLAY_TARGET" ] || DISPLAY_TARGET="$(resolve_from_root "$DISPLAY_TARGET")"
 [ -z "$GLB_OUTPUT" ] || GLB_OUTPUT="$(resolve_from_root "$GLB_OUTPUT")"
 [ -z "$GLB_OUTPUT" ] || [ ! -e "$GLB_OUTPUT" ] || { printf 'GLB输出已存在: %s\n' "$GLB_OUTPUT" >&2; exit 2; }
 [ -z "$DETECTIONS_DIR" ] || DETECTIONS_DIR="$(resolve_from_root "$DETECTIONS_DIR")"
 [ -f "$VIDEO" ] || { printf '视频不存在: %s\n' "$VIDEO" >&2; exit 1; }
+[ -z "$DISPLAY_TARGET" ] || [ -f "$DISPLAY_TARGET" ] || { printf '目标陈列 JSON 不存在: %s\n' "$DISPLAY_TARGET" >&2; exit 1; }
 [ -z "$DETECTIONS_DIR" ] || [ -d "$DETECTIONS_DIR" ] || { printf 'detections 目录不存在: %s\n' "$DETECTIONS_DIR" >&2; exit 1; }
 [ "$SERVE" != "true" ] || [ "$VIEWER_OUTPUT" = "$DEFAULT_VIEWER_OUTPUT" ] || { printf '%s\n' '--serve 只能使用默认 viewer-output；自定义目录必须挂载到 /data/' >&2; exit 2; }
 
@@ -120,6 +125,7 @@ CORE_ENV="${CORE_ENV:-$PROJECT_ROOT/.venv}"
 printf 'Video pipeline: %s -> %s\n' "$VIDEO" "$DATASET_DIR"
 SAVE_ROOT="$SAVE_ROOT" \
 PIPELINE_SURFEL_OUTPUT="$VIEWER_OUTPUT" \
+PIPELINE_DISPLAY_TARGET="$DISPLAY_TARGET" \
 DETECTOR_DEVICE="$DETECTOR_DEVICE" \
 CLASSIFIER_DEVICE="$CLASSIFIER_DEVICE" \
 CUDA_VISIBLE_DEVICES="$GPU" \

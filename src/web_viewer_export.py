@@ -15,7 +15,7 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from PIL import Image
@@ -38,6 +38,10 @@ from utils.sam3_mask_cache import (
     load_complete_frame_masks,
     map_source_bbox_to_processed,
 )
+
+if TYPE_CHECKING:
+    from src.display_footprint import DisplayTarget
+    from src.viewer_surface_repair import RepairedSurfaces
 
 _REQUIRED_CACHE_FIELDS = frozenset(
     {
@@ -74,6 +78,67 @@ _CACHE_STAT_FIELDS = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns
 def _cache_identity(path: Path) -> tuple[int, ...]:
     stat = path.stat()
     return tuple(getattr(stat, field) for field in _CACHE_STAT_FIELDS)
+
+
+def _processed_intrinsics(path: Path, frame_count: int) -> np.ndarray:
+    with np.load(path, allow_pickle=False) as scene:
+        if "intrinsic" not in scene:
+            raise WebViewerExportError("Display footprint and surface repair require processed camera intrinsics")
+        intrinsic = scene["intrinsic"]
+    if (
+        intrinsic.shape != (frame_count, 3, 3)
+        or not np.isfinite(intrinsic).all()
+        or not np.allclose(intrinsic[:, 2], [0, 0, 1])
+        or np.any(intrinsic[:, (0, 1), (0, 1)] <= 0)
+    ):
+        raise WebViewerExportError("Processed camera intrinsics are invalid")
+    return intrinsic
+
+
+def _product_regions(shape, valid_indices, labels, label_keys):
+    gids = list(dict.fromkeys(gid for gid, _ in label_keys))
+    lookup = {gid: i for i, gid in enumerate(gids)}
+    region_for_label = np.asarray([lookup[gid] for gid, _ in label_keys], dtype=np.int32)
+    regions = np.full(shape, -2, dtype=np.int32)
+    regions.ravel()[valid_indices] = -1
+    product = labels >= 0
+    regions.ravel()[valid_indices[product]] = region_for_label[labels[product]]
+    return regions, gids
+
+
+def _repair_labeled_scene(cache, geometry, intrinsic, regions, gids, sources, frame_map, level_rotation):
+    from src.viewer_surface_repair import repair_viewer_surfaces
+
+    return repair_viewer_surfaces(
+        cache, geometry[2], intrinsic, regions, gids, frame_map,
+        up=level_rotation[0][1] if level_rotation[1] else None,
+        refine_poses=frame_map is not None and cache["predicted_poses"],
+        source_images=sources, native_geometry=geometry,
+    )
+
+
+def prepare_footprint_surfaces(
+    cache_path: Path, global_mapping: dict, source_images_dir: Path, mask_cache_root: Path,
+    backend: str, video_frame_map: Path | None = None, *, level_rotation=None,
+) -> RepairedSurfaces:
+    """Run the same dense correction as the textured export, without sampling or encoding."""
+    from src.surfel_export import grid_tangents
+    from utils.scene_backend import get_scene_backend
+
+    cache = _load_da3_cache(cache_path, backend=get_scene_backend(backend).label)
+    intrinsic = _processed_intrinsics(cache_path, len(cache["image_ids"]))
+    geometry = grid_tangents(cache["points"], cache["extrinsic"])
+    valid_indices = np.flatnonzero(_viewer_valid_mask(cache, geometry[2]))
+    objects = {gid: {"instances": [dict(obs) for obs in observations]}
+               for gid, observations in global_mapping.items()}
+    labels, keys = _instance_labels_v2(cache, objects, valid_indices, geometry[2].size, mask_cache_root)
+    regions, gids = _product_regions(geometry[2].shape, valid_indices, labels, keys)
+    sources = _resolve_source_images(source_images_dir)
+    if level_rotation is None:
+        orientation, _ = get_scene_orientation(cache_path)
+        level_rotation = orientation.rotation, orientation.status == "fitted"
+    return _repair_labeled_scene(cache, geometry, intrinsic, regions, gids,
+                                [sources[int(i)] for i in cache["image_ids"]], video_frame_map, level_rotation)
 
 
 @dataclass(frozen=True)
@@ -159,6 +224,8 @@ def export_web_viewer_bundle(
     surfel_texture_edge: int | None = None,
     tuning: ViewerExportTuning | None = None,
     prepared: PreparedViewerGeometry | None = None,
+    display_target: DisplayTarget | None = None,
+    surface_video_frame_map: Path | None = None,
 ) -> dict[str, object]:
     """Publish up to 2M product points, balanced by global ID, plus 500K background."""
     tuning = tuning or ViewerExportTuning()
@@ -170,6 +237,13 @@ def export_web_viewer_bundle(
             backend = get_scene_backend(backend).label
         except ValueError as error:
             raise WebViewerExportError(f"Unsupported viewer backend: {backend}") from error
+    repair_surfaces = (surfel_texture_edge is not None or display_target is not None) and backend in {"DA3", "PromptDA"}
+    if repair_surfaces and surface_video_frame_map is None:
+        dataset_map = Path(source_images_dir).parent / "video_frames.json"
+        if dataset_map.is_file():
+            surface_video_frame_map = dataset_map
+    if surface_video_frame_map is not None and not repair_surfaces:
+        raise WebViewerExportError("Surface video tracks require a DA3 or PromptDA Surfel export")
     if prepared is not None:
         if not isinstance(prepared, PreparedViewerGeometry):
             raise WebViewerExportError("prepared must be PreparedViewerGeometry")
@@ -196,9 +270,19 @@ def export_web_viewer_bundle(
         _load_pi3x_cache(Path(da3_cache_path), Path(source_images_dir))
         if backend == "Pi3X" else _load_da3_cache(Path(da3_cache_path), backend=backend)
     )
+    geometry_options = {}
+    if display_target is not None or repair_surfaces:
+        if backend == "Pi3X":
+            raise WebViewerExportError("Display footprint requires DA3 or PromptDA")
+        geometry_options["display_intrinsic"] = _processed_intrinsics(da3_cache_path, len(cache["image_ids"]))
+        if display_target is not None:
+            geometry_options["display_target"] = display_target
+        if surface_video_frame_map is not None:
+            geometry_options["surface_video_frame_map"] = surface_video_frame_map
     objects = build_global_object_index(GlobalIDMapper(str(Path(global_mapping_path))))
     source_images = _resolve_source_images(Path(source_images_dir))
-    thumbnails = _generate_thumbnails(objects, source_images)
+    if repair_surfaces:
+        geometry_options["surface_sources"] = [source_images[int(i)] for i in cache["image_ids"]]
     frame_sharpness = prepared.frame_sharpness if prepared is not None else None
     if tuning.single_owner and prepared is None:
         from src.surfel_ownership import frame_sharpness_weights
@@ -206,6 +290,7 @@ def export_web_viewer_bundle(
         frame_sharpness = frame_sharpness_weights(
             [source_images[int(image_id)] for image_id in cache["image_ids"]]
         )
+    orientation = None
     level_rotation = None
     if backend != "Pi3X":
         orientation, _cache_event = get_scene_orientation(Path(da3_cache_path))
@@ -223,18 +308,28 @@ def export_web_viewer_bundle(
         tuning=tuning,
         frame_sharpness=frame_sharpness,
         prepared_geometry=prepared,
+        **geometry_options,
     )
     if surfel_texture_edge is not None:
         from src.surfel_export import prepare_surfels
+
+        surface_cache = sampled.pop("surface_cache", cache)
+        textures = None if prepared is None else prepared.textures
+        if textures is not None and not np.array_equal(surface_cache["extrinsic"], cache["extrinsic"]):
+            textures = replace(textures, frames=[
+                {**frame, "extrinsic": e.tolist()}
+                for frame, e in zip(textures.frames, surface_cache["extrinsic"], strict=True)
+            ])
         sampled["surfel_files"] = prepare_surfels(
-            cache, sampled["source_indices"], Path(da3_cache_path),
+            surface_cache, sampled["source_indices"], Path(da3_cache_path),
             Path(source_images_dir), surfel_texture_edge,
             scales=sampled.pop("surfel_scales"), geometry=sampled.pop("surfel_geometry"),
-            prepared_textures=None if prepared is None else prepared.textures,
+            prepared_textures=textures,
         )
     _attach_point_index_ranges(
         objects, sampled["instance_labels"], sampled["label_keys"]
     )
+    thumbnails = _generate_thumbnails(objects, source_images)
     manifest = {
         "schema_version": "3.0.0",
         "backend": backend,
@@ -253,6 +348,16 @@ def export_web_viewer_bundle(
             ).reshape(-1)
         ],
     }
+    if display_target is not None:
+        footprint = sampled["display_footprint"]
+        transform = manifest["world_to_view"]
+        footprint["outline_xz"] = [
+            [x + transform[3], z + transform[11]] for x, z in footprint["outline_xz"]
+        ]
+        if footprint["outline_xz"] and orientation is not None and orientation.plane_offset_m is not None:
+            # The leveling rotation maps the fitted plane normal to +Y.
+            footprint["plane_y"] = transform[7] - orientation.plane_offset_m
+        manifest["display_footprint"] = footprint
     minimal_objects = _minimal_objects(objects, point_count=len(sampled["positions"]))
     sku_masterdata = None if sku_masterdata_csv is None else load_sku_masterdata_csv(
         Path(sku_masterdata_csv),
@@ -270,11 +375,18 @@ def export_web_viewer_bundle(
         sampled,
         thumbnails,
     )
+    if display_target is not None:
+        logger.info(
+            "Display footprint: %s, area_m2=%s, reason=%s",
+            footprint["status"], footprint["area_m2"], footprint["reason"],
+        )
     return {
         "output_dir": str(Path(output_dir)),
         "manifest_path": str(generation / "manifest.json"),
         "point_count": int(len(sampled["positions"])),
         "thumbnail_count": len(thumbnails),
+        **({"display_footprint": manifest["display_footprint"]} if display_target is not None else {}),
+        **({"surface_repair": sampled["surface_repair"]} if "surface_repair" in sampled else {}),
     }
 
 
@@ -384,6 +496,11 @@ def _load_da3_cache(path: Path, *, backend: str = "DA3") -> dict[str, Any]:
                     "DA3 cache missing required fields: " + ", ".join(missing)
                 )
             cache = {field: loaded[field].copy() for field in _REQUIRED_CACHE_FIELDS}
+            source = loaded["camera_source"] if "camera_source" in loaded.files else None
+            predicted_poses = (
+                backend == "DA3" and source is not None
+                and source.shape == () and source.item() == "predicted"
+            )
             metric = loaded["is_metric"] if "is_metric" in loaded.files else None
             coordinate_unit = (
                 "m" if metric is not None and metric.shape == ()
@@ -468,6 +585,7 @@ def _load_da3_cache(path: Path, *, backend: str = "DA3") -> dict[str, Any]:
         "images": images,
         "affine": affine.astype(np.float64, copy=False),
         "extrinsic": extrinsic.astype(np.float64, copy=False),
+        "predicted_poses": predicted_poses,
         "source_image_sizes": sizes,
         "coordinate_unit": coordinate_unit,
     }
@@ -570,6 +688,10 @@ def _sample_points(
     tuning: ViewerExportTuning | None = None,
     frame_sharpness: np.ndarray | None = None,
     prepared_geometry: PreparedViewerGeometry | None = None,
+    display_target: DisplayTarget | None = None,
+    display_intrinsic: np.ndarray | None = None,
+    surface_video_frame_map: Path | None = None,
+    surface_sources: list[Path] | None = None,
 ) -> dict[str, Any]:
     if prepared_geometry is not None and (
         not adaptive_surfels or cache is not prepared_geometry.cache
@@ -582,7 +704,10 @@ def _sample_points(
     flat_confidence = cache["confidence"].reshape(-1)
     flat_colors = cache["images"].reshape(-1, 3)
     valid = _viewer_valid_mask(cache)
-    if adaptive_surfels or early_background:
+    repair = None
+    scene_filter = None if prepared_geometry is None else prepared_geometry.scene_filter
+    needs_grid = adaptive_surfels or early_background or surface_sources is not None
+    if needs_grid:
         from src.surfel_export import grid_tangents
         from src.surfel_sampling import EdgeAdaptiveSampler
 
@@ -590,7 +715,7 @@ def _sample_points(
             grid_tangents(cache["points"], cache["extrinsic"])
             if prepared_geometry is None else prepared_geometry.geometry
         )
-        if adaptive_surfels:
+        if adaptive_surfels or surface_sources is not None:
             valid = _viewer_valid_mask(cache, depth)
         elif np.any(valid & (~np.isfinite(depth.reshape(-1)) | (depth.reshape(-1) <= 0))):
             raise WebViewerExportError(
@@ -601,22 +726,26 @@ def _sample_points(
         valid_indices, prepared_geometry.valid_indices
     ):
         raise WebViewerExportError("prepared geometry valid point domain/order changed")
-    valid_points = flat_points[valid].astype(np.float64, copy=False)
     if level_rotation is None:
-        level_rotation = _fit_level_rotation(valid_points, cache["extrinsic"])
+        level_rotation = _fit_level_rotation(flat_points[valid], cache["extrinsic"])
     labels, label_keys = _instance_labels_v2(
         cache, objects, valid_indices, len(flat_points), mask_cache_root
     )
-    if adaptive_surfels or early_background:
+    if needs_grid:
         # Keep semantic boundaries distinct even when neighboring products are
         # on the same depth plane. Multiple observations of one global ID share
         # a region; background has its own region.
-        gids = {gid: number for number, gid in enumerate(dict.fromkeys(gid for gid, _ in label_keys))}
-        region_for_label = np.asarray([gids[gid] for gid, _ in label_keys], dtype=np.int32)
-        regions = np.full(len(flat_points), -2, dtype=np.int32)
-        regions[valid_indices] = -1
-        product = labels >= 0
-        regions[valid_indices[product]] = region_for_label[labels[product]]
+        regions, gids = _product_regions(depth.shape, valid_indices, labels, label_keys)
+        if surface_sources is not None and (np.any(labels >= 0) or surface_video_frame_map is not None):
+            repair = _repair_labeled_scene(
+                cache, (native_u, native_v, depth), display_intrinsic, regions, gids,
+                surface_sources, surface_video_frame_map, level_rotation,
+            )
+            if repair.points is not cache["points"]:
+                scene_filter = None
+            cache = {**cache, "points": repair.points, "extrinsic": repair.extrinsic}
+            native_u, native_v, depth = repair.geometry
+    if adaptive_surfels or early_background:
         # A bounded sample of native one-pixel tangents estimates spacing. Zero
         # spacing denotes a wholly degenerate grid, whose surfels have no area.
         steps = np.concatenate([
@@ -629,6 +758,21 @@ def _sample_points(
             depth, valid.reshape(depth.shape), spacing, regions.reshape(depth.shape),
             background_weights=tuning.background_edge_weights,
         )
+    display_footprint = None
+    if display_target is not None:
+        from src.display_footprint import measure_display_footprint
+
+        # Preserve all dense observations for footprint visibility voting.
+        products = (labels >= 0) & (flat_confidence[valid_indices] >= 1.0)
+        display_footprint = measure_display_footprint(
+            {**cache, "intrinsic": display_intrinsic},
+            products=valid_indices[products],
+            valid=valid & (flat_confidence >= 1.0),
+            references=display_target,
+            level_rotation=level_rotation,
+            product_ids=regions.ravel()[valid_indices[products]] if display_target == "camera_loop" else None,
+        )
+    valid_points = cache["points"].reshape(-1, 3)[valid].astype(np.float64, copy=False)
     if early_background:
         # Full-grid support remains available to both candidate selection and
         # final Surfel scale estimation; filtering sees only original candidates.
@@ -659,7 +803,7 @@ def _sample_points(
     else:
         keep_filter = filter_scene_points(
             valid_points, filter_config, protect_mask=labels >= 0,
-            prepared=None if prepared_geometry is None else prepared_geometry.scene_filter,
+            prepared=scene_filter,
         )
     if adaptive_surfels and (tuning.quality_filter or tuning.single_owner):
         from src.viewer_point_quality import camera_centers
@@ -681,6 +825,8 @@ def _sample_points(
         before = int(keep_filter.sum())
         keep_filter &= product_spill_keep(indices=valid_indices, labels=labels, depth=depth)
         logger.info("Viewer product spill removed %d points", before - int(keep_filter.sum()))
+    if repair is not None:
+        keep_filter &= repair.keep.ravel()[valid_indices]
     filtered_points = valid_points[keep_filter]
     if len(filtered_points) == 0:
         raise WebViewerExportError("DA3 point filtering removed every valid point")
@@ -696,7 +842,7 @@ def _sample_points(
         # Keep the original instance labels for point ranges and thumbnail identity.
         own = select_single_owner(
             points=valid_points[kept], frames=sources // (depth.shape[1] * depth.shape[2]),
-            labels=regions[sources],
+            labels=regions.ravel()[sources],
             normals=np.cross(native_u.reshape(-1, 3)[sources], native_v.reshape(-1, 3)[sources]),
             centers=centers, confidence=flat_confidence[sources], sharpness=frame_sharpness,
             spacing=spacing, patch_cells=tuning.owner_patch_cells,
@@ -760,6 +906,11 @@ def _sample_points(
         "level_rotation": level_rotation,
         "source_indices": valid_indices[keep_filter][keep][order],
     }
+    if display_footprint is not None:
+        result["display_footprint"] = display_footprint
+    if repair is not None:
+        result["surface_cache"] = cache
+        result["surface_repair"] = repair.report
     if early_background:
         early_counts.update(background_after_selection_filters=len(background),
                             background_final=len(background_keep),
@@ -780,6 +931,55 @@ def _estimate_scene_normals(points: np.ndarray, _extrinsic: np.ndarray) -> np.nd
     return np.tile(np.asarray([0.0, 0.0, 1.0]), (len(points), 1))
 
 
+def _bbox_area(box: list[float]) -> float:
+    return (box[2] - box[0]) * (box[3] - box[1])
+
+
+def _bbox_intersection_area(first: list[float], second: list[float]) -> float:
+    width = max(0.0, min(first[2], second[2]) - max(first[0], second[0]))
+    height = max(0.0, min(first[3], second[3]) - max(first[1], second[1]))
+    return width * height
+
+
+def _trim_nested_instance_masks(
+    instances: list[tuple[int, list[float], int]],
+    masks: dict[int, np.ndarray],
+    label_keys: list[tuple[str, int]],
+    neighboring_boxes: list[dict[str, list[float]]],
+) -> dict[int, np.ndarray]:
+    """Keep the smaller instance's pixels if a neighboring frame sees both separately."""
+    sized = [
+        (label, box, object_id, _bbox_area(box), int(masks[object_id].sum()))
+        for label, box, object_id in instances
+    ]
+    trimmed = {}
+    for label, box, object_id, area, count in sized:
+        broad = masks[object_id]
+        remaining = broad
+        gid = label_keys[label][0]
+        for other_label, other_box, other_id, other_area, other_count in sized:
+            if (
+                not other_count
+                or other_area > 0.65 * area
+                or _bbox_intersection_area(box, other_box) < 0.85 * other_area
+            ):
+                continue
+            other_gid = label_keys[other_label][0]
+            separate = any(
+                gid in boxes and other_gid in boxes
+                and _bbox_intersection_area(boxes[gid], boxes[other_gid])
+                <= 0.10 * min(_bbox_area(boxes[gid]), _bbox_area(boxes[other_gid]))
+                for boxes in neighboring_boxes
+            )
+            if separate:
+                smaller = masks[other_id]
+                if np.count_nonzero(broad & smaller) >= 0.90 * other_count:
+                    remaining = remaining & ~smaller
+        if remaining is not broad and remaining.sum() >= 0.35 * count:
+            trimmed[object_id] = remaining
+    return trimmed
+
+
 def _instance_labels_v2(
     cache: dict[str, Any],
     objects: dict[str, Any],
@@ -793,8 +993,9 @@ def _instance_labels_v2(
         int(image_id): frame for frame, image_id in enumerate(cache["image_ids"])
     }
     by_image: dict[int, list[tuple[int, list[float], int]]] = defaultdict(list)
+    boxes_by_image: dict[int, dict[str, list[float]]] = defaultdict(dict)
     label_keys: list[tuple[str, int]] = []
-    for global_id in sorted(objects, key=int):
+    for global_id in sorted(objects, key=lambda gid: (0, int(gid)) if gid.isdecimal() else (1, gid)):
         for instance_index, instance in enumerate(objects[global_id]["instances"]):
             bbox = instance.get("bbox")
             if not _valid_bbox(bbox):
@@ -802,10 +1003,13 @@ def _instance_labels_v2(
                     f"global mapping bbox is invalid for global ID {global_id}"
                 )
             label_keys.append((global_id, instance_index))
-            by_image[int(instance["image_id"])].append(
+            image_id = int(instance["image_id"])
+            box = [float(value) for value in bbox]
+            boxes_by_image[image_id][global_id] = box
+            by_image[image_id].append(
                 (
                     len(label_keys) - 1,
-                    [float(value) for value in bbox],
+                    box,
                     int(instance["object_id"]),
                 )
             )
@@ -848,12 +1052,31 @@ def _instance_labels_v2(
             ) from error
         if result.schema != SAM3_MASK_CACHE_SCHEMA:
             raise WebViewerExportError("canonical SAM3 mask cache schema is invalid")
-        for label, _bbox, object_id in instances:
+        masks = {}
+        for _label, _bbox, object_id in instances:
             mask = result.masks_by_object_id.get(object_id)
             if mask is None or mask.shape != (height, width) or mask.dtype != np.bool_:
                 raise WebViewerExportError(
                     "canonical SAM3 mask shape or dtype is invalid"
                 )
+            masks[object_id] = mask
+        nearby = [
+            boxes_by_image.get(int(cache["image_ids"][other]), {})
+            for other in (frame - 1, frame + 1)
+            if 0 <= other < frame_count
+        ]
+        trimmed = _trim_nested_instance_masks(instances, masks, label_keys, nearby)
+        for label, bbox, object_id in instances:
+            mask = trimmed.get(object_id, masks[object_id])
+            if object_id in trimmed:
+                yy, xx = np.nonzero(mask)
+                processed = np.array([[xx.min(), yy.min()], [xx.max() + 1, yy.max() + 1]])
+                source = (processed - affine[:, 2]) / np.diag(affine[:, :2])
+                crop_box = np.r_[np.maximum(source[0], bbox[:2]),
+                                 np.minimum(source[1], bbox[2:])].tolist()
+                if _valid_bbox(crop_box):
+                    gid, instance_index = label_keys[label]
+                    objects[gid]["instances"][instance_index]["thumbnail_bbox"] = crop_box
             grid[frame][mask & (grid[frame] < 0)] = label
     return grid.reshape(-1)[valid_indices], label_keys
 
@@ -939,6 +1162,8 @@ def _generate_thumbnails(
                     raise WebViewerExportError(
                         f"global mapping bbox exceeds source image bounds {width}x{height}"
                     )
+                if "thumbnail_bbox" in instance:
+                    x1, y1, x2, y2 = instance["thumbnail_bbox"]
                 pad_x = (x2 - x1) * _THUMB_PADDING
                 pad_y = (y2 - y1) * _THUMB_PADDING
                 padded_left = math.floor(x1 - pad_x)
@@ -1132,6 +1357,8 @@ def _publish_bundle(
         for relative, payload in arrays.get("surfel_files", {}).items():
             (temporary / relative).write_bytes(payload)
         _write_json(temporary / "manifest.json", manifest)
+        if "surface_repair" in arrays:
+            _write_json(temporary / "surface-repair.json", arrays["surface_repair"])
         (temporary / "positions.f32.bin").write_bytes(
             arrays["positions"].tobytes(order="C")
         )

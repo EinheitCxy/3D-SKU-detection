@@ -995,10 +995,21 @@ class SKUDetectionMain:
         surfel_texture_edge: int = 1920,
         surfel_sku_masterdata_csv: Path | None = None,
         sam3_mask_cache_root: Path | str | None = None,
+        display_target_path: Path | None = None,
+        video_frame_map: Path | None = None,
     ) -> Dict[str, bool]:
         """运行 SKU 计数流水线；无人工标注的服务请求可显式关闭准确率评估。"""
         from utils.scene_backend import SCENE_BACKENDS, get_scene_backend, validate_scene_cache_metadata
 
+        export_options = {}
+        if display_target_path is not None:
+            if surfel_output_dir is None:
+                raise ValueError("Display footprint requires Viewer output")
+            from src.display_footprint import load_display_target
+
+            export_options["display_target"] = load_display_target(display_target_path)
+        if video_frame_map is not None and surfel_output_dir is not None:
+            export_options["surface_video_frame_map"] = video_frame_map
         if surfel_output_dir is not None:
             if algorithm != "3d":
                 raise ValueError("提前生成 Surfel 需要 algorithm='3d'")
@@ -1111,6 +1122,7 @@ class SKUDetectionMain:
                     da3_cache_path=expected_result,
                     source_images_dir=Path(dataset_path) / "images",
                     surfel_texture_edge=surfel_texture_edge,
+                    prepare_filter=False,
                     backend=get_scene_backend(match_backend).label,
                 )
 
@@ -1148,7 +1160,7 @@ class SKUDetectionMain:
                 from src.web_viewer_export import export_web_viewer_bundle
                 from utils.config import default_sam3_mask_cache_root
 
-                export_web_viewer_bundle(
+                viewer_result = export_web_viewer_bundle(
                     dataset_name=Path(dataset_path).name,
                     da3_cache_path=expected_result,
                     global_mapping_path=output_dir / "dedup_detections" / "global_mapping.json",
@@ -1162,8 +1174,11 @@ class SKUDetectionMain:
                     sku_masterdata_csv=surfel_sku_masterdata_csv,
                     surfel_texture_edge=surfel_texture_edge,
                     prepared=surfel_future.result(),
+                    **export_options,
                 )
                 summary["surfel"] = True
+                if display_target_path is not None:
+                    summary["display_footprint"] = viewer_result["display_footprint"]["status"] == "estimated"
             if not quiet_outputs:
                 output_base = (
                     self.save_root if self.save_root is not None else DEFAULT_SAVE_ROOT
@@ -1563,10 +1578,12 @@ def main() -> None:
         default=None,
         help="viewer-web: bundle输出目录；pipeline: 启用提前准备的完整 Surfel 导出到此目录",
     )
+    parser.add_argument("--display-target", type=Path, help="目标陈列 JSON，启用水平占地测量")
+    parser.add_argument("--video-frame-map", type=Path, help="原视频及关键帧解码序号映射，供表面修正使用")
     parser.add_argument(
         "--surfel-texture-edge",
         type=int,
-        default=1920,
+        default=None,
         help="pipeline Surfel 纹理最长边 [256, 1920]，短边上限 1080",
     )
     parser.add_argument(
@@ -1583,6 +1600,13 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    if args.display_target is not None and (
+        args.mode not in {"pipeline", "viewer-web"}
+        or (args.mode == "pipeline" and not args.viewer_web_output)
+    ):
+        parser.error("--display-target requires viewer-web or pipeline with --viewer-web-output")
+    if args.video_frame_map is not None and args.mode not in {"pipeline", "viewer-web", "ground-stack-area"}:
+        parser.error("--video-frame-map requires pipeline, viewer-web or ground-stack-area")
 
     # 若指定了 --floor，则覆盖 dataset 为 imdata/floor_display{floor}
     if args.floor is not None:
@@ -1617,9 +1641,13 @@ def main() -> None:
                 masterdata = PROJECT_ROOT / masterdata
             surfel_options = {
                 "surfel_output_dir": Path(args.viewer_web_output).expanduser().resolve(),
-                "surfel_texture_edge": args.surfel_texture_edge,
+                "surfel_texture_edge": 1920 if args.surfel_texture_edge is None else args.surfel_texture_edge,
                 "surfel_sku_masterdata_csv": masterdata,
             }
+        if args.display_target is not None:
+            surfel_options["display_target_path"] = args.display_target
+        if args.video_frame_map is not None:
+            surfel_options["video_frame_map"] = args.video_frame_map
         app.run_complete_pipeline(
             args.dataset, args.algorithm, model_path=args.recon_model_path,
             quiet_outputs=args.quiet_outputs,
@@ -1679,6 +1707,7 @@ def main() -> None:
             app.save_root,
             sam3_mask_cache_root=args.sam3_mask_cache_root,
             backend=args.match_backend,
+            **({"video_frame_map": args.video_frame_map} if args.video_frame_map is not None else {}),
         )
         if not result["success"]:
             logger.error(
@@ -1718,6 +1747,15 @@ def main() -> None:
 
         from src.web_viewer_export import export_web_viewer_bundle
 
+        export_options = {}
+        if args.display_target is not None:
+            from src.display_footprint import load_display_target
+
+            export_options["display_target"] = load_display_target(args.display_target)
+        if args.video_frame_map is not None:
+            export_options["surface_video_frame_map"] = args.video_frame_map
+        if args.surfel_texture_edge is not None or export_options:
+            export_options["surfel_texture_edge"] = 1920 if args.surfel_texture_edge is None else args.surfel_texture_edge
         result = export_web_viewer_bundle(
             dataset_name=dataset.name,
             da3_cache_path=dataset_output / f"{args.match_backend}_cache" / "predictions.npz",
@@ -1733,6 +1771,7 @@ def main() -> None:
             backend="Pi3X" if args.match_backend == "pi3x" else get_scene_backend(args.match_backend).label,
             sku_masterdata_csv=sku_masterdata_csv,
             voxel_size_m=float(args.viewer_web_voxel_size),
+            **export_options,
         )
         logger.info(
             "viewer-web export: output_dir=%s manifest_path=%s point_count=%s thumbnails=%s",

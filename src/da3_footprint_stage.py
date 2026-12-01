@@ -106,6 +106,7 @@ def run_da3_footprint(
     sam3_mask_cache_root: Path | str | None = None,
     backend: str = "da3",
     cache_path: Path | str | None = None,
+    video_frame_map: Path | str | None = None,
 ) -> dict[str, object]:
     """Measure the union of every mapped carton's support-plane OBB footprint."""
     measurement_started_at = time.monotonic()
@@ -148,6 +149,7 @@ def run_da3_footprint(
                 "validation_and_io": None,
                 "load_pvs_masks": None,
                 "scene_orientation": None,
+                "surface_geometry": None,
                 "select_support_plane": None,
                 "per_id_obb_union": None,
                 "shadow_evidence": None,
@@ -166,6 +168,8 @@ def run_da3_footprint(
     )
     cache_frame_ids = np.empty(0, dtype=np.int64)
     evidence_observations: tuple[EvidenceObservation, ...] = ()
+    evidence_arrays = None
+    surface_tangents = None
     stages_seconds = report["performance"]["stages_seconds"]
     active_stage = "validation_and_io"
     active_stage_started_at = measurement_started_at
@@ -184,6 +188,61 @@ def run_da3_footprint(
         global_mapping, global_mapping_sha256 = _load_mapping(mapping_path, detections)
         report["global_mapping_sha256"] = global_mapping_sha256
         stages_seconds[active_stage] = time.monotonic() - active_stage_started_at
+        active_stage = "scene_orientation"
+        active_stage_started_at = time.monotonic()
+        orientation, orientation_event = get_scene_orientation(cache_path)
+        report["orientation"] = {
+            "source": "shared_scene_orientation",
+            "cache_event": orientation_event,
+            "cache_path": str(cache_path.resolve().with_name("scene_orientation.json")),
+            "status": orientation.status,
+            "normal_world": (
+                orientation.normal_world.tolist()
+                if orientation.normal_world is not None else None
+            ),
+            "reference_plane_offset_m": orientation.plane_offset_m,
+            "diagnostics": orientation.diagnostics,
+        }
+        if orientation.status != "fitted":
+            raise FootprintStageError("shared scene orientation has no fitted up direction")
+        stages_seconds[active_stage] = time.monotonic() - active_stage_started_at
+        active_stage = "surface_geometry"
+        active_stage_started_at = time.monotonic()
+        with np.load(cache_path, allow_pickle=False) as archive:
+            missing = sorted({"images", "intrinsic"} - set(archive.files))
+            if not missing:
+                intrinsic = archive["intrinsic"]
+        if missing:
+            report["geometry_source"] = {
+                "source": "legacy_metric_grid", "missing_surface_inputs": missing,
+            }
+        else:
+            from src.web_viewer_export import prepare_footprint_surfaces
+
+            frame_map = Path(video_frame_map) if video_frame_map is not None else dataset / "video_frames.json"
+            if video_frame_map is None and not frame_map.is_file():
+                frame_map = None
+            # The shared solver reloads its canonical grid. Release the old point array
+            # before allocating the corrected scene on a long scan.
+            del cache["world_points"]
+            surfaces = prepare_footprint_surfaces(
+                cache_path, global_mapping, dataset / "images", mask_cache_root,
+                backend_spec.label, frame_map, level_rotation=(orientation.rotation, True),
+            )
+            cache["world_points"] = surfaces.points
+            cache["extrinsic"] = surfaces.extrinsic
+            surface_tangents = surfaces.geometry[:2]
+            evidence_arrays = {
+                "world_points": surfaces.points, "world_points_conf": cache["world_points_conf"],
+                "intrinsic": intrinsic, "extrinsic": surfaces.extrinsic, "depth": surfaces.geometry[2][..., None],
+            }
+            report["geometry_source"] = {
+                "source": "surfel_dense_grid", "video_frame_map": str(frame_map) if frame_map else None,
+                "row_count": len(surfaces.report["shelf_rows"]["rows"]),
+                "pose_segments_accepted": sum(bool(s["accepted"]) for s in surfaces.report["segments"]),
+            }
+            del surfaces
+        stages_seconds[active_stage] = time.monotonic() - active_stage_started_at
         active_stage = "load_pvs_masks"
         active_stage_started_at = time.monotonic()
         (
@@ -200,7 +259,9 @@ def run_da3_footprint(
             report["per_global_id"],
             mask_cache_root,
             report["sam3_mask_cache"]["frames"],
+            surface_tangents,
         )
+        del surface_tangents
         all_object_points = [
             points
             for observations in masked_observations.values()
@@ -211,30 +272,12 @@ def run_da3_footprint(
             raise FootprintStageError(
                 "no mapped observations produced valid object points"
             )
-        stages_seconds[active_stage] = time.monotonic() - active_stage_started_at
-        active_stage = "scene_orientation"
-        active_stage_started_at = time.monotonic()
-        orientation, orientation_event = get_scene_orientation(cache_path)
         current_stat = cache_path.stat()
         if any(
             getattr(cache_stat, field) != getattr(current_stat, field)
             for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         ):
             raise FootprintStageError("DA3 cache changed while preparing area geometry")
-        report["orientation"] = {
-            "source": "shared_scene_orientation",
-            "cache_event": orientation_event,
-            "cache_path": str(cache_path.resolve().with_name("scene_orientation.json")),
-            "status": orientation.status,
-            "normal_world": (
-                orientation.normal_world.tolist()
-                if orientation.normal_world is not None else None
-            ),
-            "reference_plane_offset_m": orientation.plane_offset_m,
-            "diagnostics": orientation.diagnostics,
-        }
-        if orientation.status != "fitted":
-            raise FootprintStageError("shared scene orientation has no fitted up direction")
         stages_seconds[active_stage] = time.monotonic() - active_stage_started_at
         active_stage = "select_support_plane"
         active_stage_started_at = time.monotonic()
@@ -358,6 +401,7 @@ def run_da3_footprint(
             cache_frame_ids,
             evidence_observations,
             formal_snapshot,
+            evidence_arrays,
         )
     finally:
         stages_seconds["shadow_evidence"] = time.monotonic() - shadow_started_at
@@ -647,6 +691,7 @@ def _masked_observations(
     per_global_id: dict[str, Any],
     mask_cache_root: Path,
     mask_cache_frames: list[dict[str, object]],
+    surface_tangents: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[
     dict[str, list[np.ndarray]],
     np.ndarray,
@@ -767,11 +812,15 @@ def _masked_observations(
         background_points.append(frame_background)
         # Reuse the Surfel grid derivatives before selecting a height band;
         # slicing a wall by height must not turn it into horizontal evidence.
-        tangent_u, tangent_v, _ = grid_tangents(
-            point_clouds[frame_index : frame_index + 1],
-            cache["extrinsic"][frame_index : frame_index + 1],
-        )
-        normals = np.cross(tangent_u[0], tangent_v[0])[valid_background]
+        if surface_tangents is None:
+            u, v, _ = grid_tangents(
+                point_clouds[frame_index : frame_index + 1],
+                cache["extrinsic"][frame_index : frame_index + 1],
+            )
+            tangent_u, tangent_v = u[0], v[0]
+        else:
+            tangent_u, tangent_v = (t[frame_index] for t in surface_tangents)
+        normals = np.cross(tangent_u, tangent_v)[valid_background]
         lengths = np.linalg.norm(normals, axis=1, keepdims=True)
         normals = np.divide(normals, lengths, out=np.zeros_like(normals), where=lengths > 0)
         background_normals.append(normals)
@@ -800,6 +849,7 @@ def _attach_shadow_evidence(
     cache_frame_ids: np.ndarray,
     observations: tuple[EvidenceObservation, ...],
     formal_snapshot: FormalSnapshot,
+    evidence_arrays: dict[str, np.ndarray] | None,
 ) -> dict[str, object]:
     try:
         return build_shadow_evidence(
@@ -807,6 +857,7 @@ def _attach_shadow_evidence(
             cache_frame_ids=cache_frame_ids,
             observations=observations,
             formal_snapshot=formal_snapshot,
+            **({"geometry_arrays": evidence_arrays} if evidence_arrays is not None else {}),
         )
     except Exception as error:
         return {

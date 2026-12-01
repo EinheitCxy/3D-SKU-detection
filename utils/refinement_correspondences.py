@@ -8,6 +8,8 @@ so a later optimizer can use them as an independent geometric constraint.
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import cv2
@@ -20,6 +22,118 @@ class CorrespondenceExtractionError(ValueError):
     def __init__(self, message: str, diagnostics: dict[str, Any] | None = None):
         super().__init__(message)
         self.diagnostics = diagnostics
+
+
+@dataclass(frozen=True)
+class VideoTrackPair:
+    source_xy: np.ndarray
+    target_xy: np.ndarray
+    anchor_source_xy: np.ndarray
+    anchor_target_xy: np.ndarray
+
+
+def extract_video_track_pairs(
+    frame_map: Path,
+    image_ids: np.ndarray,
+    source_sizes: np.ndarray,
+    affines: np.ndarray,
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    *,
+    seed: int = 42,
+    max_matches_per_pair: int = 350,
+) -> tuple[dict[int, VideoTrackPair], dict[str, Any]]:
+    """Return independently supported adjacent pairs, including across a cut."""
+    from .rgb_video_tracking import VideoMaskTracker
+
+    cv2.setRNGSeed(int(seed))
+    frame_count, height, width = depth.shape
+    # DA3 assigns confidence 1 to sky pixels whose depth is a far placeholder.
+    valid = np.isfinite(depth) & (depth > 0) & (confidence > 1.0)
+    if not valid.any():
+        raise CorrespondenceExtractionError("video refinement needs positive, non-sky depth")
+    # A distant surface can track well in RGB while contributing poor 3D depth.
+    # Bound the anchors relative to the observed scene depth, independent of scale.
+    max_anchor_depth = 2.5 * float(np.median(depth[valid]))
+    valid &= depth <= max_anchor_depth
+    interior = [
+        cv2.erode(
+            frame.astype(np.uint8), np.ones((3, 3), np.uint8),
+            borderType=cv2.BORDER_CONSTANT, borderValue=0,
+        ).astype(bool)
+        for frame in valid
+    ]
+    diagnostics = {
+        "source": "continuous_rgb", "frame_count": frame_count,
+        "max_anchor_depth": max_anchor_depth, "pairs": [],
+    }
+    retained = {}
+    with VideoMaskTracker(frame_map) as tracker:
+        tracker.validate_image_ids(image_ids)
+        for i in range(frame_count - 1):
+            j = i + 1
+            x, y = tracker.track_scene_points(
+                int(image_ids[i]), int(image_ids[j]),
+                source_sizes=(tuple(map(int, source_sizes[i])), tuple(map(int, source_sizes[j]))),
+                affines=(affines[i], affines[j]), ref_valid=interior[i],
+            )
+            record = {"frame_i": i, "frame_j": j, "cycle_consistent_tracks": len(x)}
+            diagnostics["pairs"].append(record)
+            col, row = np.rint(y).astype(np.intp).T
+            inside = (col >= 0) & (col < width) & (row >= 0) & (row < height)
+            good = np.flatnonzero(inside)
+            good = good[interior[j][row[good], col[good]]]
+            x, y = x[good], y[good]
+            record["reliable_depth_tracks"] = len(x)
+            if len(x) < 16:
+                record.update(accepted=False, reason="too few tracks with reliable depth")
+                continue
+            fundamental, is_inlier = cv2.findFundamentalMat(
+                x, y, cv2.USAC_MAGSAC, 0.85, 0.999, 5000,
+            )
+            if fundamental is None or is_inlier is None:
+                record.update(accepted=False, reason="could not fit an epipolar model")
+                continue
+            keep = is_inlier.ravel() != 0
+            x, y = x[keep], y[keep]
+            # Rank by epipolar error, then enforce the existing spatial balance.
+            xh, yh = np.c_[x, np.ones(len(x))], np.c_[y, np.ones(len(y))]
+            left, right = yh @ fundamental, xh @ fundamental.T
+            denom = np.sqrt((left[:, :2] ** 2 + right[:, :2] ** 2).sum(axis=1))
+            error = np.abs((left * xh).sum(axis=1)) / np.maximum(denom, 1e-12)
+            ax, ay, _ = _grid_balance(
+                x, y, error, width=width, height=height, max_matches=max_matches_per_pair,
+            )
+            accepted = len(ax) >= 16 and all(
+                _has_image_coverage(uv, width=width, height=height) for uv in (ax, ay)
+            )
+            record.update(accepted=accepted, retained_matches=len(ax))
+            if accepted:
+                retained[i] = VideoTrackPair(x, y, ax, ay)
+            else:
+                record["reason"] = "epipolar inliers have insufficient count or image coverage"
+    return retained, diagnostics
+
+
+def extract_video_correspondences(
+    frame_map: Path,
+    image_ids: np.ndarray,
+    source_sizes: np.ndarray,
+    affines: np.ndarray,
+    depth: np.ndarray,
+    confidence: np.ndarray,
+    *,
+    seed: int = 42,
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
+    """Use continuous RGB tracks and DA3's reliable depth domain for refinement."""
+    pairs, diagnostics = extract_video_track_pairs(
+        frame_map, image_ids, source_sizes, affines, depth, confidence, seed=seed,
+    )
+    retained = [
+        (i, i + 1, pair.anchor_source_xy, pair.anchor_target_xy)
+        for i, pair in pairs.items()
+    ]
+    return _pack_connected_correspondences(len(image_ids), retained, diagnostics)
 
 
 def _validate_inputs(
@@ -267,6 +381,14 @@ def extract_correspondences(
             diagnostics["pairs"].append(record)
             retained.append((frame_i, frame_j, xy_i, xy_j))
 
+    return _pack_connected_correspondences(frame_count, retained, diagnostics)
+
+
+def _pack_connected_correspondences(
+    frame_count: int,
+    retained: list[tuple[int, int, np.ndarray, np.ndarray]],
+    diagnostics: dict[str, Any],
+) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     components = _connected_components(
         frame_count, [(item[0], item[1]) for item in retained]
     )

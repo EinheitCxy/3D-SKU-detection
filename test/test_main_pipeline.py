@@ -1574,3 +1574,31 @@ def test_root_parallel_refs_publish_real_complete_frame_cache(
         assert set(load_complete_frame_masks(request).masks_by_object_id) == set(
             range(len(frame["objects"]))
         )
+
+
+def test_pipeline_passes_display_selection_to_export_after_dedup(monkeypatch, tmp_path):
+    from src import web_viewer_export
+
+    app, dataset = _pipeline_fixture(monkeypatch, tmp_path)
+    app.classifier_enabled = False
+    _write_enriched_detections(dataset)
+    target = tmp_path / "display.json"
+    target.write_text(json.dumps({"views": [
+        {"image_id": 0, "target": [0, 0, 500, 600], "exclude": [[400, 0, 500, 600]]},
+    ]}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(app, "run_sku_matching", lambda *_a, **_k: calls.append("matching"))
+    monkeypatch.setattr(app, "run_dedup_sequence", lambda *_a, **_k: calls.append("dedup"))
+    monkeypatch.setattr(web_viewer_export, "prepare_web_viewer_geometry", lambda **_: None)
+
+    def publish(**kwargs):
+        assert calls == ["matching", "dedup"]
+        assert kwargs["display_target"][0].exclude == ((400., 0., 500., 600.),)
+        return {"display_footprint": {"status": "needs_review", "area_m2": None}}
+
+    monkeypatch.setattr(web_viewer_export, "export_web_viewer_bundle", publish)
+    result = app.run_complete_pipeline(
+        str(dataset), "3d", surfel_output_dir=tmp_path / "viewer", display_target_path=target,
+    )
+    assert result["surfel"] is True
+    assert result["display_footprint"] is False

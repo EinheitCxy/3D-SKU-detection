@@ -156,6 +156,8 @@ PromptDA 没有原生 confidence head。共享缓存的 `depth_conf` / `world_po
 
 ## Footprint 与 SAM3 cache
 
+正式占地命令复用 Viewer 的密集几何校正。指定 `--video-frame-map` 可使用原视频观测。历史缓存缺少内参或 RGB 时会使用原米制几何，报告在 `geometry_source` 记录来源和缺项。
+
 运行顺序是 canonical contract：matching 必须完成 **全部** `batch_all_refs` references；`--mode ground-stack-area` 是独立的后端计量阶段，`--mode viewer-web` 可在 dedup 后直接发布产品 bundle。matching 是唯一的 SAM3 producer；它在默认 `enable_sam3_mask_sampling: true` 下以 SAM3.1 PVS 生成每个 frame 的完整 processed-space masks。master gate 为 false 时 matching 走既有 bbox sampling 且不发布 cache，任何需要实例点标签的 export 必须 fail closed。
 
 v2 cache 的每个 payload 是选定 backend 的 processed grid 上 `(object_count, height, width)` bool masks，以 little-endian `np.packbits` 无损打包到 `masks.npz`；manifest 以 `object_id` 绑定 mask，而非依赖数组位置。DA3 与 PromptDA 的 RGB resize/affine 各自保留，不能交叉复用 masks。partial、mismatched 或 corrupt frame 不能命中。`sam3_mask_cache/v1` 与 v2 不兼容，v1 从不读取、迁移、复制、fallback 或自动删除。
@@ -263,6 +265,16 @@ CLI 通过 `--mode pipeline --algorithm 3d --viewer-web-output <目录>` 启用�
 当前固定保留 **最多 200 万商品点 + 最多 50 万背景点**，取代此前商品 mask 全量输出规则。SAM 内有效点先受几何过滤保护；之后按非空 `global_id` 均分商品预算，将同一商品的多帧观测合并抽样。小组实际点数不足配额时回收未用配额并分配给其他组；组内使用固定随机种子、不放回均匀抽样。总商品点不足 200 万时不抽样。空 SAM 掩码不能产生商品点。分辨率对照固定上述预算，预算仅影响可视化导出，不改变 mapping 匹配输入。
 
 位置、颜色、Surfel U/V、源帧和点击范围使用相同点索引。此上限由导出端控制，Viewer 不再独立截断点数组；旧包需重新导出才生效。
+
+## Viewer 自动表面修复
+
+DA3 和 PromptDA 生成纹理 Surfel 时，在 SAM 实例和 global ID 确定后自动运行表面校正，再执行过滤和采样。单独重导照片可用 `main.py --mode viewer-web --surfel-texture-edge 1920` 并指定原数据及输出目录。视频入口会自动传入关键帧到原视频的映射。
+
+- 同一货架至少三个横向相邻商品、支撑高度和正面法向相近时，各商品为该排的正面方向投票。每个包装在自己的深度中心小幅调整倾角，边缘渐退。局部法向和曲率用于排除顶面、侧面及明显弯曲的包装，可信水平朝向缺失时跳过此项。
+- 在相邻观测的同一商品内部，使用原图纹理和单应性筛选对应点。视频可额外提供连续光流。用空间分块留出估计同一表面沿原像素射线的深度偏移。一项指标有实质改善时，允许另一项轻微波动。重投影误差最多增加 0.30 个处理网格像素，三维间距最多增加 0.25 个局部采样间距，同时检查 90 分位数、折间偏移和轮廓。一个局部采样间距约为该表面相机深度除以处理网格焦距。
+- 对重复覆盖的同面区域，在每一对相邻视图内比较同商品共视纹理的观察角度、局部清晰度与投影采样密度，取质量比中位数作一次选帧；质量相近时使用覆盖更完整的观测。验证深度一致、面朝向相容、目标像素仍有完整支撑后移除重复样本；支持过删除决策的目标像素受保护。缺失支撑、遮挡或独有角度的观测保留在候选集中。最后在既有点数预算下采样。
+- 新增深度校正固定 K/E。有原视频且缓存标记为 DA3 自估相机时，可额外运行已有的分段位姿／尺度优化和可见包装折边校正。Scanner 外参与没有相机来源标记的旧缓存使用固定相机。PromptDA 缓存的深度有效标记仅用于有效性判断。
+- 导出从最终点位生成 U/V 切向量与纹理遮挡深度。Viewer 陈列轮廓直接取该次修正后的密集观测，独立占地计量从同一场景缓存按相同流程计算。可复用预编码的 JPEG，几何改变时重新计算依赖点位的过滤结果。每个包含商品修复过程的 generation 生成 `surface-repair.json`，`shelf_rows` 记录行和每个观测的法向夹角，`face_alignment` 记录深度候选及实测误差，`fusion` 记录重叠区来源及移除点数。
 
 ## 可选的 DA3 几何优化模块
 

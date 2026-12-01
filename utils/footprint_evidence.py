@@ -9,6 +9,7 @@ claim.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Sequence
@@ -111,12 +112,12 @@ def build_shadow_evidence(
     cache_frame_ids: np.ndarray,
     observations: Sequence[EvidenceObservation],
     formal_snapshot: FormalSnapshot,
+    geometry_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> dict[str, object]:
     """Return JSON-safe, non-authoritative evidence without raising.
 
-    Camera data is deliberately loaded in a separate NPZ read.  Expected
-    optional-data absence and camera-contract failures receive distinct statuses;
-    every other ordinary evidence exception is isolated as ``failed_evidence``.
+    Use the supplied dense measurement geometry for both evidence paths.
+    Legacy measurements read optional camera fields from their original cache.
     """
 
     if formal_snapshot.plane is None:
@@ -132,10 +133,11 @@ def build_shadow_evidence(
         }
 
     try:
-        geometry = _load_formal_geometry_cache(Path(cache_path), cache_frame_ids)
+        geometry = _load_formal_geometry_cache(Path(cache_path), cache_frame_ids, geometry_arrays)
         mask_robustness = _build_mask_robustness(
             geometry, observations, formal_snapshot
         )
+        del geometry
     except Exception as error:
         mask_robustness = {
             "status": "failed_evidence",
@@ -143,7 +145,7 @@ def build_shadow_evidence(
         }
 
     try:
-        camera = _load_optional_camera_cache(Path(cache_path), cache_frame_ids)
+        camera = _load_optional_camera_cache(Path(cache_path), cache_frame_ids, geometry_arrays)
         result = _build_valid_camera_evidence(camera, observations, formal_snapshot)
     except EvidenceUnavailable as error:
         result = {"mode": "shadow", "status": error.status, "reason": str(error)}
@@ -160,23 +162,19 @@ def build_shadow_evidence(
 
 
 def _load_formal_geometry_cache(
-    cache_path: Path, cache_frame_ids: np.ndarray
+    cache_path: Path, cache_frame_ids: np.ndarray,
+    geometry_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> _GeometryCache:
     try:
-        with np.load(cache_path, allow_pickle=False) as loaded:
-            missing = [
-                field
-                for field in ("world_points", "world_points_conf")
-                if field not in loaded.files
-            ]
+        with (np.load(cache_path, allow_pickle=False) if geometry_arrays is None
+              else nullcontext(geometry_arrays)) as loaded:
+            missing = sorted({"world_points", "world_points_conf"} - set(loaded))
             if missing:
                 raise EvidenceComputationError(
                     "DA3 cache missing formal geometry fields: " + ", ".join(missing)
                 )
-            world_points = np.asarray(loaded["world_points"], dtype=np.float64).copy()
-            confidence = np.asarray(
-                loaded["world_points_conf"], dtype=np.float64
-            ).copy()
+            world_points = np.asarray(loaded["world_points"], dtype=np.float64)
+            confidence = np.asarray(loaded["world_points_conf"], dtype=np.float64)
     except EvidenceComputationError:
         raise
     except (OSError, ValueError, KeyError) as error:
@@ -396,19 +394,19 @@ def _qualified_geometry_grid(
 
 
 def _load_optional_camera_cache(
-    cache_path: Path, cache_frame_ids: np.ndarray
+    cache_path: Path, cache_frame_ids: np.ndarray,
+    geometry_arrays: Mapping[str, np.ndarray] | None = None,
 ) -> _CameraCache:
     try:
-        with np.load(cache_path, allow_pickle=False) as loaded:
-            missing = [field for field in _CAMERA_FIELDS if field not in loaded.files]
+        with (np.load(cache_path, allow_pickle=False) if geometry_arrays is None
+              else nullcontext(geometry_arrays)) as loaded:
+            missing = sorted(set(_CAMERA_FIELDS) - set(loaded))
             if missing:
                 raise EvidenceUnavailable(
                     "unavailable_missing_camera_fields",
                     "DA3 cache missing optional camera fields: " + ", ".join(missing),
                 )
-            arrays = {field: loaded[field].copy() for field in _CAMERA_FIELDS}
-    except EvidenceUnavailable:
-        raise
+            arrays = {field: loaded[field] for field in _CAMERA_FIELDS}
     except (OSError, ValueError, KeyError) as error:
         raise CameraContractError(f"cannot read optional DA3 camera fields: {error}") from error
 

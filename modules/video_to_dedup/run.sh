@@ -2,7 +2,7 @@
 # video -> 去重后的 SKU 数目和机器可读去重结果（默认不输出辅助带框图）
 #
 # 链路:
-#   [1] 抽帧   cv2 按 fps 采样 -> images/0.JPG,1.JPG,... (直接 0-based, 对齐 core 输入约定)
+#   [1] 抽帧   cv2 按 fps 采样 -> images/0.jpg,1.jpg,... 和 video_frames.json
 #   [2] SKU检测 -> detections_results/0.json,1.json,...（modules/sku_detector）
 #   [3] pipeline main.py --mode pipeline (da3 + 3d) -> 匹配+去重+global_id
 #   [4] 提取   去重SKU数目 = global_mapping.json 的 key 数
@@ -54,11 +54,17 @@ run_frame_sample() {
   mkdir -p "$DATASET_DIR/images"
   cd "$CORE_DIR"
   run_python "$CORE_ENV" - "$VIDEO" "$DATASET_DIR/images" "$FPS" <<'PYEOF'
-import sys, cv2, os
+import json
+import sys
 from pathlib import Path
+
+import cv2
+
 video, out, fps = sys.argv[1], sys.argv[2], float(sys.argv[3])
 output_dir = Path(out)
 output_dir.mkdir(parents=True, exist_ok=True)
+frame_map = output_dir.parent / "video_frames.json"
+frame_map.unlink(missing_ok=True)
 for path in output_dir.iterdir():
     if path.stem.isdigit() and path.suffix.lower() in {".jpg", ".jpeg", ".png"}:
         path.unlink()
@@ -67,17 +73,31 @@ if not cap.isOpened():
     sys.exit(f"[ERROR] 无法打开视频: {video}")
 vfps = cap.get(cv2.CAP_PROP_FPS)
 step = max(1, int(round(vfps / fps)))
-idx = fi = 0
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
-    if fi % step == 0:
-        cv2.imwrite(str(output_dir / f"{idx}.jpg"), frame, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
-        idx += 1
-    fi += 1
-cap.release()
-print(f"  抽帧完成: {idx} 张 -> {out} (视频fps={vfps:.2f}, 采样间隔={step}帧)")
+frame_indices = {}
+fi = 0
+try:
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        if fi % step == 0:
+            image_id = len(frame_indices)
+            image_path = output_dir / f"{image_id}.jpg"
+            if not cv2.imwrite(str(image_path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+                sys.exit(f"[ERROR] 无法保存抽帧: {image_path}")
+            frame_indices[str(image_id)] = fi
+        fi += 1
+finally:
+    cap.release()
+if not frame_indices:
+    sys.exit(f"[ERROR] 视频没有可解码帧: {video}")
+temp_map = frame_map.with_suffix(".json.tmp")
+temp_map.write_text(
+    json.dumps({"video_path": str(Path(video).resolve()), "frame_indices": frame_indices}),
+    encoding="utf-8",
+)
+temp_map.replace(frame_map)
+print(f"  抽帧完成: {len(frame_indices)} 张 -> {out} (视频fps={vfps:.2f}, 采样间隔={step}帧)")
 PYEOF
 }
 
@@ -107,6 +127,9 @@ run_pipeline() {
   local viewer_args=()
   if [ -n "${PIPELINE_SURFEL_OUTPUT:-}" ]; then
     viewer_args+=(--viewer-web-output "$PIPELINE_SURFEL_OUTPUT")
+  fi
+  if [ -n "${PIPELINE_DISPLAY_TARGET:-}" ]; then
+    viewer_args+=(--display-target "$PIPELINE_DISPLAY_TARGET")
   fi
   run_python "$CORE_ENV" main.py --mode pipeline --dataset "$DATASET_DIR" \
     --algorithm 3d --match_backend da3 --recon_backend da3 \

@@ -17,7 +17,9 @@ import utils.scene_orientation as scene_orientation
 from utils.scene_orientation import SceneOrientation
 from utils.sam3_mask_cache import (
     FrameMaskCacheRequest,
+    FrameMaskCacheResult,
     ProcessedDetectionPrompt,
+    SCHEMA as MASK_SCHEMA,
     load_or_compute_frame_masks,
 )
 
@@ -224,6 +226,50 @@ def _stable_geometry(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.parametrize("neighbor_separates_instances", [False, True])
+def test_nested_mask_ownership_uses_adjacent_observation(
+    monkeypatch, neighbor_separates_instances,
+):
+    cache = {
+        "points": np.zeros((2, 8, 8, 3), dtype=np.float32),
+        "image_ids": np.array([21, 22]),
+        "affine": np.tile(np.eye(2, 3), (2, 1, 1)),
+        "source_image_sizes": np.tile([8, 8], (2, 1)),
+    }
+    top_box = [1, 0, 7, 4]
+    full_box = [1, 0, 7, 8]
+    lower_box = [1, 4, 7, 8]
+    objects = {
+        "331": {"instances": [
+            {"image_id": 21, "object_id": 13, "bbox": full_box},
+            {"image_id": 22, "object_id": 10, "bbox": top_box if neighbor_separates_instances else full_box},
+        ]},
+        "333": {"instances": [
+            {"image_id": 21, "object_id": 15, "bbox": lower_box},
+            {"image_id": 22, "object_id": 9, "bbox": lower_box},
+        ]},
+    }
+    full = np.zeros((8, 8), dtype=bool)
+    full[:, 1:7] = True
+    top = full.copy()
+    top[4:] = False
+    bottom = full & ~top
+    payload = {21: {13: full, 15: bottom}, 22: {10: top, 9: bottom}}
+    monkeypatch.setattr(
+        exporter, "load_complete_frame_masks",
+        lambda request: FrameMaskCacheResult(payload[request.image_id], "hit", MASK_SCHEMA),
+    )
+    labels, keys = exporter._instance_labels_v2(cache, objects, np.arange(128), 128, Path("/unused"))
+    first_frame = labels.reshape(2, 8, 8)[0]
+    assert keys == [("331", 0), ("331", 1), ("333", 0), ("333", 1)]
+    assert np.all(first_frame[top] == 0)
+    assert np.all(first_frame[bottom] == (2 if neighbor_separates_instances else 0))
+    assert np.count_nonzero(first_frame >= 0) == full.sum()
+    assert full[bottom].all()
+    if neighbor_separates_instances:
+        assert objects["331"]["instances"][0]["thumbnail_bbox"] == top_box
+
+
 def test_background_voxels_preserve_winners_ties_and_first_seen_order():
     points = np.asarray([
         [2.1, 0.0, 1.0], [-0.1, 0.0, 1.0], [0.1, 0.0, 1.0],
@@ -296,6 +342,65 @@ def _surfel_cache(exporter_inputs):
     cache["world_points_conf"][0, 0, 1] = np.nan
     cache["world_points"][0, 1, 0, 2] = -1
     np.savez_compressed(path, **cache)
+
+
+@pytest.mark.parametrize(("camera_source", "video", "refine_poses"), [
+    ("predicted", True, True), ("predicted", False, False), (None, True, False),
+    ("external_or_unknown", True, False),
+])
+def test_default_surfel_repair_updates_geometry_visibility_and_prepared_camera(
+    exporter_inputs, monkeypatch, camera_source, video, refine_poses,
+):
+    from src import display_footprint, viewer_surface_repair
+    from src.surfel_export import grid_tangents
+
+    _surfel_cache(exporter_inputs)
+    path = exporter_inputs["da3_cache_path"]
+    if camera_source is not None:
+        with np.load(path) as archive:
+            arrays = dict(archive)
+        np.savez(path, **arrays, camera_source=np.array(camera_source))
+    filt = PointCloudFilterConfig(enabled=False)
+    prepared = exporter.prepare_web_viewer_geometry(
+        da3_cache_path=path, source_images_dir=exporter_inputs["source_images_dir"],
+        surfel_texture_edge=256, filter_config=filt,
+    )
+    video_map = path.with_name("video.json") if video else None
+    def repair(cache, depth, k, regions, gids, frame_map, **options):
+        assert options["refine_poses"] is refine_poses
+        assert frame_map == video_map
+        assert [image.stem for image in options["source_images"]] == ["7"]
+        assert options["native_geometry"][2] is prepared.geometry[2]
+        points = cache["points"] * 1.1
+        e = cache["extrinsic"].copy()
+        if refine_poses:
+            e[0, 0, 3] += 0.01
+            points[0, :, :, 0] -= 0.01
+        return viewer_surface_repair.RepairedSurfaces(
+            points, e, grid_tangents(points, e), np.ones_like(depth, bool), {"checked": True},
+        )
+
+    def footprint(cache, **_options):
+        assert cache["points"][0, 0, 0, 2] == pytest.approx(1.1)
+        return {"outline_xz": [], "status": "needs_review", "reason": "test", "area_m2": None}
+
+    raw_filter = exporter.filter_scene_points
+    def filter_corrected(points, config, **options):
+        assert options["prepared"] is None
+        return raw_filter(points, config, **options)
+
+    monkeypatch.setattr(viewer_surface_repair, "repair_viewer_surfaces", repair)
+    monkeypatch.setattr(display_footprint, "measure_display_footprint", footprint)
+    monkeypatch.setattr(exporter, "filter_scene_points", filter_corrected)
+    scene = export_web_viewer_bundle(**exporter_inputs, surfel_texture_edge=256, filter_config=filt,
+                                     prepared=prepared, display_target=(), surface_video_frame_map=video_map)
+    generation = Path(scene["manifest_path"]).parent
+    assert scene["surface_repair"]["checked"]
+    assert np.fromfile(generation / "positions.f32.bin", dtype="<f4").reshape(-1, 3)[:, 2].tolist() == pytest.approx([1.1, 1.1])
+    assert np.fromfile(generation / "surfel-depth.f16.bin", dtype="<f2")[0] == pytest.approx(1.1, abs=.001)
+    metadata = json.loads((generation / "surfel.json").read_text())
+    assert metadata["frames"][0]["extrinsic"][0][3] == pytest.approx(.01 if refine_poses else 0.)
+    assert prepared.textures.frames[0]["extrinsic"][0][3] == 0.
 
 
 @pytest.mark.parametrize("filter_enabled", [False, True])
@@ -925,6 +1030,7 @@ def test_viewer_web_cli_routes_minimal_exporter_arguments(
         "output_dir": output_dir.resolve(),
         "source_images_dir": dataset / "images",
         "sam3_mask_cache_root": default_sam3_mask_cache_root(dataset_output),
+        "backend": "DA3",
         "sku_masterdata_csv": main_module.PROJECT_ROOT / "runtime" / "sku_masterdata.csv",
         "voxel_size_m": 0.005,
     }

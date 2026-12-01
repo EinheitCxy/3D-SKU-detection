@@ -318,6 +318,7 @@ def main(argv=None, model=None) -> None:
             preprocess_resolution=np.asarray(args.process_res, dtype=np.int32),
             preprocess_method=np.asarray(PREPROCESS_METHOD, dtype="<U18"),
             use_ray_pose=np.asarray(args.use_ray_pose, dtype=np.bool_),
+            camera_source=np.asarray("predicted"),
             is_metric=np.asarray(is_metric, dtype=np.int32),
             scale_factor=np.asarray(
                 scale_factor if scale_factor is not None else np.nan, dtype=np.float32
