@@ -6,6 +6,8 @@ export type AreaMeasurementState = {
   readonly vertices: readonly AreaPoint[];
   readonly closed: boolean;
   readonly areaM2: number | null;
+  /** Horizontal path length; includes the last-to-first edge after closure. */
+  readonly lengthM: number | null;
   readonly error: string | null;
 };
 
@@ -97,11 +99,15 @@ export class AreaMeasurement {
   private error: string | null = null;
 
   get state(): AreaMeasurementState {
+    let length = 0;
+    for (let i = 1; i < this.vertices.length; i++) length += distance(this.vertices[i - 1], this.vertices[i]);
+    if (this.closed) length += distance(this.vertices[this.vertices.length - 1], this.vertices[0]);
     return {
       active: this.active,
       vertices: this.vertices.map(([x, z]) => [x, z] as AreaPoint),
       closed: this.closed,
       areaM2: this.areaM2,
+      lengthM: this.vertices.length >= 2 && Number.isFinite(length) ? length : null,
       error: this.error,
     };
   }

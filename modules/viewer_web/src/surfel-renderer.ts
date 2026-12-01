@@ -10,7 +10,11 @@ import type { ViewerBundle } from "./bundle-loader";
 // Source visibility separately permits 1.5% of the sampled source-camera depth.
 const BLEND_DEPTH_ABSOLUTE_TOLERANCE = 0.001;
 const BLEND_DEPTH_GRID_STEP_RATIO = 0.5;
-const SOURCE_DEPTH_RELATIVE_TOLERANCE = 0.015;
+export const SOURCE_DEPTH_RELATIVE_TOLERANCE = 0.015;
+export const DEFAULT_SURFEL_RADIUS = 1.05;
+export function surfelRadiusForSize(size: number): number {
+  return Math.min(2.0, Math.max(0.6, DEFAULT_SURFEL_RADIUS * size / 0.004));
+}
 const MAX_NATIVE_STRETCH = 2.0;
 const MAX_FOOTPRINT_ASPECT = 4.0;
 const MAX_FINAL_DIAMETER_STEPS = 6.0;
@@ -329,6 +333,7 @@ export function createSurfelRenderer(
     renderer.setRenderTarget(target); renderer.setClearColor(0, 0); renderer.clear(); renderer.render(scene, camera);
   };
   return {
+    get frontDepthTexture() { return front.texture; },
     setCamera(next: Camera) { camera = next; },
     render() {
       sync();
@@ -344,7 +349,7 @@ export function createSurfelRenderer(
       front.setSize(width, height); accumulation.setSize(width, height); winner.setSize(width, height); ids.setSize(width, height);
       uniforms.uResolution.value.set(width, height);
     },
-    setRadius(size: number) { uniforms.uRadius.value = Math.min(2.0, Math.max(0.6, 1.05 * size / 0.004)); },
+    setRadius(size: number) { uniforms.uRadius.value = surfelRadiusForSize(size); },
     setSourceSelection(enabled: boolean) { uniforms.uSourceSelection.value = enabled; },
     select(ranges: readonly (readonly [number, number])[]) {
       (selected.array as Uint8Array).fill(0);

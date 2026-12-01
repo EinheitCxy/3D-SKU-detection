@@ -33,6 +33,7 @@ import type { ViewerBundle } from "./bundle-loader";
 import type { ObjectIndex } from "./contracts";
 import type { Manifest } from "./contracts";
 import { AreaMeasurement, type AreaPoint, type AreaMeasurementState } from "./area-measurement";
+import { createDisplayFootprintOverlay } from "./display-footprint";
 import { POINTS_LAYER, createViewerPipeline } from "./edl";
 import { focusedCameraPosition } from "./focus";
 import {
@@ -53,13 +54,18 @@ const CLICK_THRESHOLD_PX = 6;
 const MIN_POINT_SIZE = 0.004;
 const MAX_POINT_SIZE = 0.07;
 export const DEFAULT_POINT_SIZE = MIN_POINT_SIZE;
-const DEFAULT_SURFEL_SIZE = MAX_POINT_SIZE;
+export const DEFAULT_SURFEL_SIZE = MIN_POINT_SIZE;
 const MAX_SPLAT_PIXELS = 64;
 const FOG_NEAR_RADII = 1;
 const FOG_FAR_RADII = 8;
 const LIGHT_DIRECTION = new Vector3(0.45, 0.75, 0.5).normalize();
 const VIEW_TRANSITION_MS = 420;
 const SELECTION_BOX_PADDING_RATIO = 0.02;
+
+export interface ViewerCameraView {
+  readonly position: readonly [number, number, number];
+  readonly target: readonly [number, number, number];
+}
 
 export interface ViewerSceneController {
   getAreaMeasurementAvailability(): string | null;
@@ -69,6 +75,7 @@ export interface ViewerSceneController {
   undoAreaMeasurement(): void;
   clearAreaMeasurement(): void;
   setAreaMeasurementHandler(handler: ((state: AreaMeasurementState) => void) | null): void;
+  setDisplayOutlineOnly(enabled: boolean): void;
   setRenderMode(mode: "points" | "surfel"): void;
   setSourceSelection(enabled: boolean): void;
   selectGlobalId(globalId: string | null): void;
@@ -78,6 +85,8 @@ export interface ViewerSceneController {
   getPointSize(): number;
   setVisibleGlobalIds(ids: ReadonlySet<string>): void;
   setViewPreset(preset: "fit" | "top" | "isometric"): void;
+  getCameraView(): ViewerCameraView;
+  setCameraView(view: ViewerCameraView): void;
   setPointPickHandler(handler: ((globalId: string) => void) | null): void;
   dispose(): void;
 }
@@ -149,7 +158,11 @@ export function horizontalPointAtNdc(camera: OrthographicCamera, x: number, y: n
   return hit === null ? null : [hit.x, hit.z];
 }
 
-export function createViewerScene(container: HTMLElement, bundle: ViewerBundle): ViewerSceneController {
+export function createViewerScene(
+  container: HTMLElement,
+  bundle: ViewerBundle,
+  { focusDisplay = false } = {},
+): ViewerSceneController {
   const scene = new Scene();
   const background = new Color("#ffffff");
   scene.background = background;
@@ -164,6 +177,7 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
   renderer.outputColorSpace = SRGBColorSpace;
   renderer.toneMapping = ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.1;
+  renderer.setClearColor(background);
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   container.append(renderer.domElement);
 
@@ -193,6 +207,7 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
   );
   worldGroup.matrixAutoUpdate = false;
   scene.add(worldGroup);
+  const viewToWorld = worldGroup.matrix.clone().invert();
 
   let renderMode: "points" | "surfel" = bundle.surfels ? "surfel" : "points";
   let points: Points | null = null;
@@ -210,6 +225,14 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
   );
   const worldBox = box.clone().applyMatrix4(worldGroup.matrix);
   const sceneCenter = worldBox.getCenter(new Vector3());
+  const footprint = bundle.manifest.display_footprint;
+  const footprintOverlay = createDisplayFootprintOverlay(footprint);
+  const footprintY = footprint?.plane_y;
+  const displayBounds = focusDisplay && footprint && footprintY !== undefined
+    ? new Box3().setFromPoints(footprint.outline_xz.map(([x, z]) => new Vector3(x, footprintY, z)))
+    : null;
+  const measurementY = footprintY ?? sceneCenter.y;
+  let displayOutlineOnly = false;
   const sceneSpan = Math.max(worldBox.getSize(new Vector3()).length(), 1);
   const sceneRadius = Math.max(sceneSpan * 0.5, 1);
   let measurementHeight = sceneSpan;
@@ -308,17 +331,18 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
       const state = measurement.state;
       if (state.closed) return;
       const first = state.vertices[0];
-      const projected = first ? new Vector3(first[0], sceneCenter.y, first[1]).project(camera) : null;
+      const projected = first ? new Vector3(first[0], measurementY, first[1]).project(camera) : null;
       if (state.vertices.length >= 3 && projected !== null
         && Math.hypot((projected.x - pointer.x) * rect.width / 2, (projected.y - pointer.y) * rect.height / 2) <= 10) {
         measurement.close();
       } else {
-        const point = horizontalPointAtNdc(measurementCamera, pointer.x, pointer.y, sceneCenter.y);
+        const point = horizontalPointAtNdc(measurementCamera, pointer.x, pointer.y, measurementY);
         if (point) measurement.addPoint(point);
       }
       publishMeasurement();
       return;
     }
+    if (displayOutlineOnly) return;
     raycaster.setFromCamera(pointer, camera);
     const surfelHit = renderMode === "surfel" ? surfels?.pick((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height) : null;
     const hitIndices = renderMode === "surfel" ? (surfelHit == null ? [] : [surfelHit])
@@ -338,7 +362,7 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
     const rect = renderer.domElement.getBoundingClientRect();
     measurementHover = horizontalPointAtNdc(measurementCamera,
       (event.clientX - rect.left) / rect.width * 2 - 1,
-      -(event.clientY - rect.top) / rect.height * 2 + 1, sceneCenter.y);
+      -(event.clientY - rect.top) / rect.height * 2 + 1, measurementY);
     drawMeasurement();
   };
   const onKeyDown = (event: KeyboardEvent) => {
@@ -365,13 +389,17 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
       if (progress === 1) focusAnimation = null;
     }
     controls.update();
-    if (renderMode === "surfel") surfels?.render();
+    if (displayOutlineOnly) renderer.clear();
+    else if (renderMode === "surfel") surfels?.render();
     else pipeline?.composer.render();
+    const depth = renderMode === "surfel" ? surfels?.frontDepthTexture : pipeline?.frontDepthTexture;
+    footprintOverlay?.render(renderer, camera, displayOutlineOnly ? null : depth ?? null, renderMode === "surfel");
     drawMeasurement();
-    return renderMode === "points" || focusAnimation !== null;
+    return (!displayOutlineOnly && renderMode === "points") || focusAnimation !== null;
   }
   renderLoop.request();
-  setViewPreset("fit", false);
+  if (displayBounds) frameDisplay(false);
+  else setViewPreset(footprintOverlay === null ? "fit" : "isometric", false);
 
   return {
     getAreaMeasurementAvailability() { return areaMeasurementAvailability(bundle.manifest); },
@@ -386,11 +414,13 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
         controls.enabled = true;
         camera = measurementCamera;
         measurementCamera.zoom = 1;
-        const size = worldBox.getSize(new Vector3());
+        const measurementBounds = displayBounds ?? worldBox;
+        const size = measurementBounds.getSize(new Vector3());
+        const center = measurementBounds.getCenter(new Vector3());
         measurementHeight = 1.15 * Math.max(size.z, size.x / perspectiveCamera.aspect, 0.1);
-        measurementControls.target.copy(sceneCenter);
-        measurementCamera.position.copy(sceneCenter).add(new Vector3(0, sceneRadius * 4, 0));
-        measurementCamera.lookAt(sceneCenter);
+        measurementControls.target.copy(center);
+        measurementCamera.position.copy(center).add(new Vector3(0, sceneRadius * 4, 0));
+        measurementCamera.lookAt(center);
         measurementCamera.updateMatrixWorld();
         controls.update();
         pipeline?.setCamera(camera);
@@ -406,6 +436,12 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
     undoAreaMeasurement() { measurement.undo(); publishMeasurement(); },
     clearAreaMeasurement() { measurement.clear(); publishMeasurement(); },
     setAreaMeasurementHandler(handler) { measurementHandler = handler; handler?.(measurement.state); },
+    setDisplayOutlineOnly(enabled) {
+      if (footprintOverlay === null) return;
+      displayOutlineOnly = enabled;
+      if (displayBounds && !measurement.state.active) frameDisplay(enabled);
+      renderLoop.request();
+    },
     setSourceSelection(enabled) {
       surfels?.setSourceSelection(enabled);
       renderLoop.request();
@@ -472,6 +508,20 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
     setViewPreset(preset) {
       setViewPreset(preset, true);
     },
+    getCameraView() {
+      return {
+        position: perspectiveCamera.position.clone().applyMatrix4(viewToWorld).toArray(),
+        target: perspectiveControls.target.clone().applyMatrix4(viewToWorld).toArray(),
+      };
+    },
+    setCameraView(view) {
+      if (measurement.state.active) return;
+      focusAnimation = null;
+      perspectiveCamera.position.fromArray(view.position).applyMatrix4(worldGroup.matrix);
+      perspectiveControls.target.fromArray(view.target).applyMatrix4(worldGroup.matrix);
+      perspectiveControls.update();
+      renderLoop.request();
+    },
     setPointPickHandler(handler) {
       pickHandler = handler;
     },
@@ -488,6 +538,7 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
       perspectiveControls.dispose();
       measurementControls.dispose();
       overlay.remove();
+      footprintOverlay?.dispose();
       pipeline?.dispose();
       surfels?.dispose();
       scene.traverse((object) => {
@@ -530,9 +581,19 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
     const width = container.clientWidth, height = container.clientHeight;
     overlay.setAttribute("viewBox", `0 0 ${width} ${height}`);
     const project = (point: AreaPoint) => {
-      const p = new Vector3(point[0], sceneCenter.y, point[1]).project(camera);
+      const p = new Vector3(point[0], measurementY, point[1]).project(camera);
       return [(p.x + 1) * width / 2, (1 - p.y) * height / 2] as const;
     };
+    if (footprintOverlay === null && footprint?.outline_xz.length) {
+      const automatic = document.createElementNS(overlay.namespaceURI, "polygon");
+      automatic.setAttribute("class", "display-footprint-outline");
+      automatic.setAttribute("points", footprint.outline_xz.map(p => project(p).join(",")).join(" "));
+      automatic.setAttribute("stroke", "#0284c7");
+      automatic.setAttribute("stroke-width", "2");
+      automatic.setAttribute("fill", footprint.status === "estimated" ? "rgba(2,132,199,0.13)" : "none");
+      if (footprint.status === "needs_review") automatic.setAttribute("stroke-dasharray", "5 4");
+      overlay.append(automatic);
+    }
     const positions = state.vertices.map(project);
     if (positions.length) {
       const outline = document.createElementNS(overlay.namespaceURI, state.closed ? "polygon" : "polyline");
@@ -604,18 +665,59 @@ export function createViewerScene(container: HTMLElement, bundle: ViewerBundle):
     renderLoop.request();
   }
 
+  function frameDisplay(outlineOnly: boolean): void {
+    if (!displayBounds) return;
+    const target = displayBounds.getCenter(new Vector3());
+    const size = displayBounds.getSize(new Vector3());
+    if (!outlineOnly) {
+      size.y = Math.min(Math.hypot(size.x, size.z), Math.max(0, worldBox.max.y - target.y));
+      target.y += size.y / 2;
+    }
+    const direction = target.clone().sub(sceneCenter).setY(0);
+    if (direction.lengthSq() === 0) direction.copy(viewPresetDirection("isometric")).setY(0);
+    direction.normalize().setY(outlineOnly ? 1.3 : 0.8).normalize();
+    const tanHalfFov = Math.tan((perspectiveCamera.fov * Math.PI) / 360);
+    const distance = Math.max(
+      0.65 * size.length() / (tanHalfFov * Math.min(1, perspectiveCamera.aspect)),
+      0.35,
+    );
+    focusAnimation = null;
+    controls.target.copy(target);
+    camera.position.copy(target).addScaledVector(direction, distance);
+    camera.lookAt(target);
+    controls.update();
+  }
+
   function setViewPreset(preset: "fit" | "top" | "isometric", animateView: boolean): void {
     if (measurement.state.active) return;
+    const topBounds = preset === "top" && selectedGlobalIdForCamera === null ? displayBounds : null;
     const target = selectedGlobalIdForCamera === null
-      ? sceneCenter
+      ? topBounds?.getCenter(new Vector3()) ?? sceneCenter
       : computeSelectionBox(selectedGlobalIdForCamera)
         ?.applyMatrix4(worldGroup.matrix)
         .getCenter(new Vector3()) ?? sceneCenter;
     const direction = viewPresetDirection(preset);
-    const distance = Math.max(
-      sceneRadius / Math.tan((perspectiveCamera.fov * Math.PI) / 360) * (preset === "top" ? 1.15 : 1.5),
-      1,
-    );
+    const tanHalfFov = Math.tan((perspectiveCamera.fov * Math.PI) / 360);
+    let distance = Math.max(sceneRadius / tanHalfFov * (preset === "top" ? 1.15 : 1.5), 1);
+    if (topBounds && footprint) {
+      const size = topBounds.getSize(new Vector3());
+      let [width, height] = [size.x, size.z];
+      // An exactly vertical OrbitControls camera inherits an arbitrary azimuth.
+      // Fix its heading so that the projected rectangle fits the actual viewport.
+      direction.set(0, 1, .001);
+      if (footprint.status === "estimated" && footprint.outline_xz.length === 4) {
+        const ring = footprint.outline_xz;
+        const edges = ring.map(([x, z], i) => new Vector3(ring[(i + 1) % 4][0] - x, 0, ring[(i + 1) % 4][1] - z));
+        const long = edges.reduce((a, b) => a.lengthSq() >= b.lengthSq() ? a : b).normalize();
+        const horizontal = ring.map(([x, z]) => x * long.x + z * long.z);
+        const vertical = ring.map(([x, z]) => -x * long.z + z * long.x);
+        width = Math.max(...horizontal) - Math.min(...horizontal);
+        height = Math.max(...vertical) - Math.min(...vertical);
+        direction.set(-.001 * long.z, 1, .001 * long.x);
+      }
+      const clearance = Math.min(1.5, Math.max(0, worldBox.max.y - target.y));
+      distance = Math.max(.60 * Math.max(height, width / perspectiveCamera.aspect) / tanHalfFov + clearance, .35);
+    }
     const offset = direction.normalize().multiplyScalar(distance);
     const position = target.clone().add(offset);
     if (animateView) animateToView(position, target, VIEW_TRANSITION_MS);

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { AreaMeasurement, polygonArea, type AreaPoint } from "../../modules/viewer_web/src/area-measurement";
+import { displayMeasurementText, manualMeasurementText } from "../../modules/viewer_web/src/area-measurement-panel";
 const square: AreaPoint[] = [[0, 0], [2, 0], [2, 2], [0, 2]];
 
 describe("polygonArea", () => {
@@ -28,6 +29,32 @@ describe("polygonArea", () => {
 });
 
 describe("AreaMeasurement", () => {
+  it("measures the horizontal path as drawn and includes the closing edge only after closure", () => {
+    const measurement = new AreaMeasurement();
+    measurement.start();
+    measurement.addPoint([4, 0]);
+    expect(measurement.state.lengthM).toBeNull();
+    measurement.addPoint([7, 4]);
+    expect(manualMeasurementText(measurement.state)).toBe("水平路径长 5.000 m");
+    measurement.addPoint([7, 0]);
+    expect(measurement.state.lengthM).toBe(9);
+    measurement.close();
+    expect(manualMeasurementText(measurement.state)).toBe("水平面积 6.0000 m² · 周长 12.000 m");
+    measurement.undo();
+    expect(measurement.state.lengthM).toBe(9);
+    measurement.undo();
+    expect(measurement.state.lengthM).toBe(5);
+    measurement.clear();
+    expect(manualMeasurementText(measurement.state)).toBe("");
+  });
+
+  it("reports automatic dimensions only for measured outlines carrying both fields", () => {
+    const footprint = { status: "estimated" as const, area_m2: 4, reason: null, outline_xz: square };
+    expect(displayMeasurementText(footprint)).toBe("陈列占地 4.00 m²");
+    expect(displayMeasurementText({ ...footprint, length_m: 2.5, width_m: 1.8 })).toContain("2.50 × 1.80 m");
+    const review = { status: "needs_review" as const, area_m2: null, reason: "target_outline_disconnected", outline_xz: square };
+    expect(displayMeasurementText(review)).toBe("陈列占地待复核 · 轮廓分成多段");
+  });
   it("closes, stops retaining results, reopens then removes points", () => {
     const measurement = new AreaMeasurement();
     measurement.start();

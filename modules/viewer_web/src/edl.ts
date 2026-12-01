@@ -122,6 +122,10 @@ class EDLPass extends Pass {
     this.renderTarget.setSize(width, height);
   }
 
+  get frontDepthTexture(): DepthTexture | null {
+    return this.renderTarget.depthTexture;
+  }
+
   render(renderer: WebGLRenderer, _writeBuffer: WebGLRenderTarget, readBuffer: WebGLRenderTarget): void {
     // 1. Points-only pass into the color+depth target (layer-scoped, scene
     //    background + fog still apply through the point material).
@@ -191,6 +195,7 @@ class OverlayPass extends Pass {
 
 export interface ViewerPipeline {
   readonly composer: EffectComposer;
+  readonly frontDepthTexture: DepthTexture | null;
   setCamera(camera: ViewerCamera): void;
   setPixelRatio(pixelRatio: number): void;
   setSize(width: number, height: number): void;
@@ -228,6 +233,7 @@ export function createViewerPipeline(
   composer.addPass(outputPass);
   return {
     composer,
+    get frontDepthTexture() { return edlPass.frontDepthTexture; },
     setCamera(next) {
       edlPass.camera = next;
       overlayPass.camera = next;

@@ -12,7 +12,25 @@ export interface Manifest {
   readonly display_bounds: readonly [number, number, number, number, number, number];
   readonly world_to_view: readonly number[];
   readonly measurement?: MeasurementMetadata;
+  readonly display_footprint?: DisplayFootprint;
 }
+
+export type DisplayFootprint = ({
+  readonly status: "estimated";
+  readonly area_m2: number;
+  /** Long and short sides of the minimum-area rectangle in Viewer XZ. */
+  readonly length_m?: number;
+  readonly width_m?: number;
+  readonly reason: null;
+} | {
+  readonly status: "needs_review";
+  readonly area_m2: null;
+  readonly reason: string;
+}) & {
+  readonly outline_xz: readonly (readonly [number, number])[];
+  /** Fitted plane height in the centered Viewer coordinate system. */
+  readonly plane_y?: number;
+};
 
 export interface MeasurementMetadata {
   readonly coordinate_unit: "m" | "unknown";
@@ -70,6 +88,8 @@ export function validateManifest(value: unknown): Manifest {
   const displayBounds = validateDisplayBounds(record.display_bounds);
   const worldToView = validateWorldToView(record.world_to_view);
   const measurement = "measurement" in record ? validateMeasurement(record.measurement) : undefined;
+  const displayFootprint = "display_footprint" in record
+    ? validateDisplayFootprint(record.display_footprint) : undefined;
   return {
     schema_version: "3.0.0",
     dataset_name: datasetName,
@@ -78,7 +98,52 @@ export function validateManifest(value: unknown): Manifest {
     display_bounds: displayBounds,
     world_to_view: worldToView,
     ...(measurement === undefined ? {} : { measurement }),
+    ...(displayFootprint === undefined ? {} : { display_footprint: displayFootprint }),
   };
+}
+
+function validateDisplayFootprint(value: unknown): DisplayFootprint {
+  const record = asRecord(value, "manifest display_footprint");
+  if (!Array.isArray(record.outline_xz)) {
+    throw contractError("display_footprint outline_xz must contain Viewer XZ vertices");
+  }
+  const outline = record.outline_xz.map((point): [number, number] => {
+    if (!Array.isArray(point) || point.length !== 2
+      || !point.every((value) => typeof value === "number" && Number.isFinite(value))) {
+      throw contractError("display_footprint vertices must be finite XZ pairs");
+    }
+    return [point[0], point[1]];
+  });
+  if (outline.length !== 0 && outline.length < 3) {
+    throw contractError("display_footprint needs at least three outline vertices");
+  }
+  const geometry: { outline_xz: typeof outline; plane_y?: number } = { outline_xz: outline };
+  if ("plane_y" in record) {
+    if (typeof record.plane_y !== "number" || !Number.isFinite(record.plane_y) || !outline.length) {
+      throw contractError("display_footprint plane_y requires a finite height and an outline");
+    }
+    geometry.plane_y = record.plane_y;
+  }
+  if (record.status === "estimated" && typeof record.area_m2 === "number"
+    && Number.isFinite(record.area_m2) && record.area_m2 > 0 && record.reason === null
+    && outline.length >= 3) {
+    const result = { status: "estimated" as const, area_m2: record.area_m2, reason: null, ...geometry };
+    if (!("length_m" in record) && !("width_m" in record)) return result;
+    const { length_m, width_m } = record;
+    if (typeof length_m !== "number" || typeof width_m !== "number"
+      || !Number.isFinite(length_m) || !Number.isFinite(width_m)
+      || width_m <= 0 || length_m < width_m) {
+      throw contractError("display_footprint length_m and width_m must be positive ordered lengths");
+    }
+    return { ...result, length_m, width_m };
+  }
+  if (record.status === "needs_review" && record.area_m2 === null) {
+    return {
+      status: "needs_review", area_m2: null, ...geometry,
+      reason: asNonEmptyString(record.reason, "display_footprint reason"),
+    };
+  }
+  throw contractError("display_footprint has an invalid status or area");
 }
 
 function validateMeasurement(value: unknown): MeasurementMetadata {

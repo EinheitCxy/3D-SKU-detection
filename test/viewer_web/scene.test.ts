@@ -1,10 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { DynamicDrawUsage, Matrix4, OrthographicCamera, ShaderMaterial, Uint8BufferAttribute } from "three";
-import { areaMeasurementAvailability, horizontalPointAtNdc, viewPresetDirection, createPoints, isPointClickRelease, selectionRangesForGlobalIds } from "../../modules/viewer_web/src/scene";
+import { DEFAULT_SURFEL_SIZE, areaMeasurementAvailability, horizontalPointAtNdc, viewPresetDirection, createPoints, isPointClickRelease, selectionRangesForGlobalIds } from "../../modules/viewer_web/src/scene";
+import { surfelRadiusForSize } from "../../modules/viewer_web/src/surfel-renderer";
 import { polygonArea } from "../../modules/viewer_web/src/area-measurement";
 import type { Manifest } from "../../modules/viewer_web/src/contracts";
 
 describe("point-only scene", () => {
+  it("starts Surfels at the approved client coverage radius", () => {
+    expect(surfelRadiusForSize(DEFAULT_SURFEL_SIZE)).toBeCloseTo(1.05);
+  });
   it("accepts only a short primary point click", () => {
     const press = { pointerId: 7, clientX: 100, clientY: 200 };
     expect(isPointClickRelease(press, { pointerId: 7, clientX: 104, clientY: 203, button: 0, isPrimary: true })).toBe(true);

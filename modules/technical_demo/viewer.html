@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>RETAILEYE · 交互场景</title><link rel="stylesheet" href="/viewer-embed.css"></head>
+<body><main class="viewer-shell">
+  <div id="surface-review" class="surface-review" hidden>
+    <nav aria-label="表面对照">
+      <a id="surface-original" href="/surface-review/original">原始场景</a>
+      <a id="surface-repaired" href="/surface-review/repaired">自动修复</a>
+    </nav>
+    <div id="surface-examples" aria-label="对照商品"></div>
+  </div>
+  <div class="scene-controls"><div><button id="view-fit">全景</button><button id="view-top">俯视</button><button id="view-isometric">斜视</button></div><span id="scene-counts">连接场景中…</span></div>
+  <div id="canvas-host" class="canvas-host"><p id="load-status" class="loading-message" role="status">正在连接场景…</p><span id="mode-hint">点击高亮 · 拖动旋转 · 滚轮缩放</span></div>
+  <div id="measure-tools"></div>
+  <section class="selection"><div class="scene-controls object-controls"><label for="object-select">Global ID</label><select id="object-select"><option value="">点击商品 / 选择对象</option></select><button id="focus-object">聚焦</button><button id="clear-selection">清除</button></div><h2 id="selected-name">点击场景中的商品，查看跨帧观测</h2><p id="selection-detail">每个 Global ID 对应一个实例，可有多次观测</p><div id="observations"></div></section>
+</main><script type="module" src="/viewer.js"></script></body></html>

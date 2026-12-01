@@ -45,6 +45,21 @@ describe("minimal viewer contracts", () => {
     expect(validateManifest(validManifest).measurement).toBeUndefined();
   });
 
+  it("preserves the automatic display outline and keeps review areas unpublished", () => {
+    const outline = [[0, 0], [2, 0], [2, 0.8], [0, 0.8]];
+    const estimated = { status: "estimated", area_m2: 1.6, reason: null, outline_xz: outline, plane_y: -0.4 };
+    expect(validateManifest({ ...validManifest, display_footprint: estimated }).display_footprint).toEqual(estimated);
+    const dimensions = { ...estimated, length_m: 2, width_m: 0.8 };
+    expect(validateManifest({ ...validManifest, display_footprint: dimensions }).display_footprint).toEqual(dimensions);
+    expect(() => validateManifest({ ...validManifest, display_footprint: { ...estimated, length_m: 2 } })).toThrow(/length_m/);
+    expect(() => validateManifest({ ...validManifest, display_footprint: { ...dimensions, width_m: 3 } })).toThrow(/width_m/);
+    const review = { status: "needs_review", area_m2: null, reason: "unconfirmed_target_boundary", outline_xz: outline };
+    expect(validateManifest({ ...validManifest, display_footprint: review }).display_footprint).toEqual(review);
+    expect(validateManifest({ ...validManifest, display_footprint: { ...review, length_m: null, width_m: null } }).display_footprint).toEqual(review);
+    expect(() => validateManifest({ ...validManifest, display_footprint: { ...review, area_m2: 1.6 } })).toThrow(/display_footprint/);
+    expect(() => validateManifest({ ...validManifest, display_footprint: { ...estimated, plane_y: NaN } })).toThrow(/plane_y/);
+  });
+
   it.each(["m", "unknown"])("accepts explicit measurement unit %s", (coordinate_unit) => {
     for (const orientation_status of ["fitted", "not_found"]) {
       const measurement = { coordinate_unit, horizontal_plane: "viewer_xz", orientation_status };

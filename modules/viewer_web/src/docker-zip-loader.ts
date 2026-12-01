@@ -1,19 +1,9 @@
 import { assertLittleEndian, type ViewerBundle } from "./bundle-loader";
-import { validateManifest, validateObjectIndex, validateSkuMasterData } from "./contracts";
+import { validateManifest, validateObjectIndex } from "./contracts";
 import { validateSurfelVersion } from "./surfel-loader";
-import masterDataUrl from "../masterdata.json?url";
+import { loadTaskSkuMasterData, type CompactMasterData } from "./sku-masterdata-loader";
 
 export type DockerRenderMode = "points" | "surfel";
-type CompactMasterData = Record<string, [string | null, string | null, string | null, boolean]>;
-let sharedMasterData: Promise<CompactMasterData> | undefined;
-
-function loadMasterData(): Promise<CompactMasterData> {
-  sharedMasterData ??= fetch(masterDataUrl).then(async response => {
-    if (!response.ok) throw new Error(`SKU 主数据下载失败：HTTP ${response.status}`);
-    return await response.json() as CompactMasterData;
-  });
-  return sharedMasterData;
-}
 
 const COMMON_FILES = new Set(["manifest.json", "positions.f32.bin", "normals.i8.bin", "objects.json"]);
 const POINT_FILES = new Set([...COMMON_FILES, "colors.u8.bin"]);
@@ -41,15 +31,7 @@ export async function loadDockerViewerBundle(
   const colors = decodeComponents(requiredEntry(entries, "colors.u8.bin"), pointCount, "colors", Uint8Array);
   const normals = decodeComponents(requiredEntry(entries, "normals.i8.bin"), pointCount, "normals", Int8Array);
   const objects = validateObjectIndex(parseJson(entries, "objects.json"), pointCount);
-  const knownSkuIds = new Set(Object.values(objects).flatMap(object => object.ordered_skus.map(sku => sku.sku_id)));
-  const sharedData = masterData ?? await loadMasterData();
-  const selectedData = Object.fromEntries([...knownSkuIds].map(skuId => {
-    const row = sharedData[skuId];
-    if (row === undefined) throw new Error(`SKU 主数据缺少 SKU ID：${skuId}`);
-    const [manufacturer, brand, category, is_posm] = row;
-    return [skuId, { manufacturer, brand, category, is_posm }];
-  }));
-  const skuMasterData = validateSkuMasterData(selectedData, knownSkuIds);
+  const skuMasterData = await loadTaskSkuMasterData(objects, masterData);
   const assets = createAssetUrls(entries, objects, mode);
   return {
     manifest, objects, skuMasterData, positions, colors, normals, pointCount,

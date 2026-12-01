@@ -600,7 +600,7 @@ export function mountViewer(root: HTMLElement, bundle: ViewerBundle): void {
       viewControlsExpanded = false;
       configureViewControlsState(controlsToggle, controlsPanel, false);
     }
-  });
+  }, bundle.manifest.display_footprint);
   sceneStage.append(measurementPanel.element);
   window.addEventListener("pagehide", () => {
     measurementPanel.dispose();
