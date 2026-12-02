@@ -1,15 +1,25 @@
 # PromptDA + LiDAR 接入共享三维流水线
 
 本接点复用 `scripts/3d/scanner/candidates.py` 中已经实现的 Scanner → PromptDA full 推理。
-主流水线消费转换后的米制场景缓存，不再要求几何由 DA3 产生。默认 backend 仍为 DA3。
+主流水线可从 Scanner 原始文件直接生成米制场景缓存，也可读取已有缓存。默认 backend 为 DA3。
 
-## 两层入口与数据流
+## 入口与数据流
+
+已有逐帧检测的 Scanner 数据集可以直接运行一次完整匹配。将 `images/`、`depths/`、`confidences/`、`cameras.json` 和带外部分类型字段的 `detections_results/` 放在同一目录。
+
+```bash
+uv run python main.py --mode pipeline --match_backend promptda --no-classifier \
+  --dataset /data/new-scan --save_root Output/scanner-runs \
+  --viewer-web-output Output/scanner-runs/new-scan/viewer
+```
+
+已有检测包含分类结果时使用 `--no-classifier`。模型位置和规范见 [Scanner 入口](../scripts/3d/scanner/README.md)。
 
 | 入口 | 输入 | 负责的工作 | 输出 |
 |---|---|---|---|
 | Scanner 独立重建 | RGB、原生 LiDAR depth、逐帧 K/E | 每秒取最近一帧，PromptDA 逐帧预测，再用 K/E 反投影；不运行 SKU matching | 原始 `predictions.npz`、POINTS `cloud.glb`、`run.json` |
-| CPU 缓存转换 | 上一步的 dense NPZ、同一组原图 | 保留深度与相机，补齐世界点、帧身份、原图到处理网格的 affine | `promptda_cache/predictions.npz`，schema-v3 |
-| 根 CLI 下游 | 转换后的缓存、原图、detections | `--match_backend promptda` 选择几何数据源，执行 PVS、matching、dedup、Viewer 或 footprint | matching/PVS cache、去重结果、Viewer bundle、面积报告 |
+| CPU 缓存转换 | 上一步的 dense NPZ、同一组原图 | 固定相机，以跨帧纹理验证深度调整，计算世界点、帧身份和像素 affine | `promptda_cache/predictions.npz`，schema-v3 |
+| 根 CLI 下游 | Scanner 原始文件或转换后的缓存、原图、detections | `--match_backend promptda` 选择几何数据源，执行 PVS、matching、dedup、Viewer 或 footprint | matching/PVS cache、去重结果、Viewer bundle、面积报告 |
 
 LiDAR depth 是 PromptDA 的网络输入；相机 K/E 用于输出深度的反投影，模型不接收 K/E。
 完整 LiDAR prompt 的有效值保留原始米制数值，包含 confidence 0/1/2，不以高置信度筛选缩减输入。
@@ -24,7 +34,8 @@ flowchart TB
     prepared --> model["PromptDA: RGB + 米制 LiDAR prompt"]
     model --> native["dense predictions.npz，保留 K/E"]
     native --> points["独立 POINTS cloud.glb"]
-    native --> cache["CPU 转换: promptda_cache/predictions.npz"]
+    native --> cache["校正深度，生成 promptda_cache/predictions.npz"]
+    model -->|完整 pipeline 从内存写入| cache
     cache --> matching["detections + PVS / matching / dedup"]
     cache --> geometry["并行 Surfel 几何准备"]
     matching --> viewer["Viewer bundle / 可选纹理 GLB"]
@@ -40,12 +51,12 @@ flowchart TB
 
 | 信息 | 原始 Scanner PromptDA 产物 | 共享缓存适配 |
 |---|---|---|
-| 相机 Z 深度 | `depth[F,H,W]`，米 | 保留数值，补成 matching 所需的 `[F,H,W,1]` |
+| 相机 Z 深度 | `depth[F,H,W]`，米 | 纹理验证通过时校正深度，保存为 matching 所需的 `[F,H,W,1]` |
 | 处理后 RGB | `processed_images[F,H,W,3]`，uint8 | 保存为 `images`，不重新 resize |
 | 相机内参 | `intrinsics[F,3,3]`；当前1008模式使用实际resize半像素变换，原图模式保留source K | 保存为 `intrinsic` |
 | 相机外参 | `extrinsics[F,3,4]`，可信 Scanner OpenCV world→camera | 保存为 `extrinsic`，不重新估计位姿 |
 | 帧身份 | 原始 `frame_ids`，不要求连续 | 保存为 `image_ids`，消费时按 ID 对齐 |
-| 尺度 | `is_metric=1`，LiDAR 米制 prompt | 不拟合新尺度，转换的 `scale_factor=1` |
+| 尺度 | `is_metric=1`，LiDAR 米制 prompt | `scale_factor=1` 表示输入为米制，实际深度校正记录在 `scanner_depth_alignment` |
 | 世界点 | 未保存完整逐像素网格 | 用 K、Z、E 反投影，保留 `[F,H,W,3]` 网格 |
 | 原图尺寸与 affine | 当前 NPZ 记录处理策略、1008长边与网络尺寸 | 从指定原图补齐实际resize affine；原图模式为identity |
 | confidence | 没有原生 confidence 输出 | 显式 `confidence_kind=validity`，1 表示有效深度，不能解释为预测确定性 |
@@ -112,9 +123,7 @@ uv run python main.py --mode ground-stack-area \
 ```
 
 转换为 CPU 操作，使用未压缩 `np.savez`，拒绝覆盖已有目标。不加载 PromptDA、SAM 或 DA3 模型。
-主 pipeline 中 PromptDA cache miss 会给出转换命令并停止；模型推理仍由已有 Scanner 工具负责，
-不添加根 CLI 的第二套 PromptDA 模型 loader。`promptda` 是共享场景缓存的 matching backend，
-不是 `--recon_backend` 的选项；不要用 `--mode reconstruct --recon_backend promptda` 启动它。
+完整 pipeline 在缺少可用缓存时按数字帧号配对相机、RGB、深度和置信度，调用 Scanner 的 PromptDA 推理并直接写入共享缓存。已有缓存可继续使用。
 pipeline 示例保留现有本地分类流程；已有 enriched detections 时可加 `--no-classifier`，
 外部分类字段仍须满足根 [README 的分类契约](../README.md#personalcare-classification-in-viewer-objects)。
 
@@ -145,11 +154,17 @@ pipeline `--viewer-web-output` 路径。自定义 Viewer 输出目录也不会�
 
 ## 下游接口与并行
 
+对于相机朝内绕拍、各侧都有商品观测的地堆，Surfel 导出会自动提取主体，生成带 `scene_scope: "orbit_display"` 的 manifest。相邻且受多个机位支持的未标记陈列物可延伸到商品框之外，包括被架和底座。导出端清除跨机位深度反驳的前景点和与主体脱离的高处碎片。Viewer 默认从斜上方展示整组陈列，实拍机位可由下拉框切换。该包的对象数表示有可点选表面的匹配轨迹，全扫描轨迹保存在匹配输出。占地长宽和面积仍需足够的边界证据，具体实拍对照见 [Viewer 改善报告](work-journal/2026-12-02-viewer-quality/STATUS.md)。
+
 - `utils/scene_backend.py` 显式登记已接入的 DA3、PromptDA 米制网格能力，保留真实 backend 标识。
-- `prepare_web_viewer_geometry(..., backend="PromptDA")` 与 matching 并行计算原始几何、共享 NN/SOR 和纹理。
+- `prepare_web_viewer_geometry(..., backend="PromptDA")` 与 matching 并行计算切向量和原始照片纹理。几何过滤在实例 mask 就绪后执行。
   最终标签、商品保护、proxy DBSCAN、背景平面清理、预算和采样仍在 matching/dedup 完成后应用。
 - Viewer 导出、prepared geometry 和 GLB 校验实际 backend，不能用 DA3 的 prepared 数据冒充 PromptDA。
   现有公开参数名 `da3_cache_path` 保留，但其内容由显式 backend 选择。
+- 当相邻照片有足够视差时，Scanner 表面修正固定米制 K/E，用双向光流和纹理三角测量估计同一段扫描共享的深度系数，并在有纹理支持的位置细调。独立匹配的 SIFT 角点检查重投影误差和三维点间距。第一次写入缓存时同步生成修正后的 `depth` 和 `world_points`，匹配投影、断轨重连和导出读取同一网格。缓存中的 `scanner_depth_alignment` 记录每帧是否通过校正，导出复用该报告，在 `surface-repair.json` 中可查看。
+- 匹配按相邻帧投影并比较 SAM mask 内的纹理。去重阶段对中间一至两帧缺失的候选做双向跟踪，端点相互支持且轨迹无同帧冲突时合并。跨过多个独立商品的检测带有 `compound_detection` 标记，原始框和 ID 可追溯，公共逐帧结果将它标成 `is_deduplicated=true`。
+- 单侧横扫货架时，导出会把深度一致且重复可见的表面分配给较靠近图像中心的相机。独有表面和遮挡后方的观测继续参与导出。报告中的 `sweep_source_selection` 给出保留与移除的样本数。重叠的托盘和瓶身由子商品 SAM mask 优先取得瓶身像素，外托的可见部分仍可点选。原图可见但未标注的表面只有在两个不同机位的 mask 内部支持同一 ID、深度和遮挡检查通过时才补归属。
+- Scanner 源照片的贴图按 `--surfel-texture-edge` 等比缩小，只在照片超过指定长边时缩图。1920×1440 的扫描在长边 1920 下保留全部纹理像素，PromptDA 继续使用 1008 长边的推理网格。
 - PVS 仍由 matching 生产，先绑定缓存的实际网格与 affine；1008/504缓存使用相同的AREA processed RGB，
   原图缓存直接保留原RGB。不同网格不得复用processed masks。
   默认缓存目录为 `sam3_mask_cache_promptda_sam31_pvs/v2`，DA3 原目录保持不变。
