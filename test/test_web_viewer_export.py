@@ -270,6 +270,30 @@ def test_nested_mask_ownership_uses_adjacent_observation(
         assert objects["331"]["instances"][0]["thumbnail_bbox"] == top_box
 
 
+def test_tray_keeps_exposed_pixels_and_children_own_their_individual_masks(monkeypatch):
+    cache = {
+        "points": np.zeros((1, 8, 8, 3), dtype=np.float32),
+        "image_ids": [21], "affine": [np.eye(2, 3)], "source_image_sizes": [[8, 8]],
+    }
+    objects, masks = {}, {}
+    for index, box in enumerate(([0, 0, 8, 8], [1, 1, 3, 6], [4, 1, 6, 6])):
+        objects[str(index + 1)] = {"instances": [{"image_id": 21, "object_id": index, "bbox": box}]}
+        mask = np.zeros((8, 8), dtype=bool)
+        x, y, right, bottom = box
+        mask[y:bottom, x:right] = True
+        masks[index] = mask
+    monkeypatch.setattr(
+        exporter, "load_complete_frame_masks",
+        lambda request: FrameMaskCacheResult(masks, "hit", MASK_SCHEMA),
+    )
+    labels, keys = exporter._instance_labels_v2(cache, objects, np.arange(64), 64, Path("/unused"))
+    expected = np.zeros((8, 8), dtype=int)
+    expected[masks[1]] = 1
+    expected[masks[2]] = 2
+    assert keys == [("1", 0), ("2", 0), ("3", 0)]
+    np.testing.assert_array_equal(labels.reshape(8, 8), expected)
+
+
 def test_background_voxels_preserve_winners_ties_and_first_seen_order():
     points = np.asarray([
         [2.1, 0.0, 1.0], [-0.1, 0.0, 1.0], [0.1, 0.0, 1.0],

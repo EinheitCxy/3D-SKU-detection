@@ -2,7 +2,7 @@ import json
 import numpy as np
 import pytest
 from PIL import Image
-from src.surfel_export import grid_tangents, prepare_surfels
+from src.surfel_export import grid_tangents, prepare_surfels, prepare_surfel_textures
 
 @pytest.mark.parametrize('count', [33, 256])
 def test_export_preserves_every_source_frame(tmp_path, count):
@@ -32,3 +32,19 @@ def test_over_byte_capacity_fails_before_encoding(tmp_path):
     path=tmp_path/'predictions.npz';np.savez(path,intrinsic=np.tile(np.eye(3),(count,1,1)))
     with pytest.raises(ValueError,match='256'):
         prepare_surfels({'points':np.ones((count,2,2,3))},np.array([0]),path,tmp_path,256,scales=None,geometry=None)
+
+
+@pytest.mark.parametrize("scanner,size", [(True, [1920, 1440]), (False, [1440, 1080])])
+def test_texture_resolution_for_four_by_three_capture(tmp_path, scanner, size):
+    images = tmp_path / "images"
+    images.mkdir()
+    Image.new("RGB", (1920, 1440)).save(images / "0.jpg")
+    path = tmp_path / "predictions.npz"
+    np.savez(path, intrinsic=np.eye(3)[None])
+    cache = {
+        "points": np.zeros((1, 1, 1, 3)), "image_ids": [0], "scanner_geometry": scanner,
+        "source_image_sizes": [[1920, 1440]], "affine": [np.eye(3)[:2]],
+        "extrinsic": np.eye(4)[None, :3],
+    }
+    textures = prepare_surfel_textures(cache, path, images, 1920)
+    assert textures.frames[0]["texture_size"] == size

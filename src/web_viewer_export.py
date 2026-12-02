@@ -25,6 +25,7 @@ from src.viewer_export_tuning import ViewerExportTuning
 from utils.da3_cache_validation import validate_affine_linear_parts
 from utils.global_id_mapper import GlobalIDMapper
 from utils.global_object_index import build_global_object_index
+from utils.matching_box_roles import nested_box_contents
 from utils.scene_backend import is_scanner_cache
 from utils.scene_orientation import fit_scene_orientation, get_scene_orientation
 from utils.pointcloud_filter import (
@@ -110,9 +111,12 @@ def _product_regions(shape, valid_indices, labels, label_keys):
 def _repair_labeled_scene(cache, geometry, intrinsic, regions, gids, sources, frame_map, level_rotation):
     from src.viewer_surface_repair import repair_viewer_surfaces
 
+    up = level_rotation[0][1] if level_rotation[1] else None
+    if up is None and cache.get("scanner_geometry"):
+        up = np.array([0., 1., 0.])
     return repair_viewer_surfaces(
         cache, geometry[2], intrinsic, regions, gids, frame_map,
-        up=level_rotation[0][1] if level_rotation[1] else None,
+        up=up,
         refine_poses=frame_map is not None and cache["predicted_poses"],
         source_images=sources, native_geometry=geometry,
     )
@@ -305,6 +309,9 @@ def export_web_viewer_bundle(
         voxel_size=voxel_size,
         filter_config=filter_config,
         adaptive_surfels=surfel_texture_edge is not None,
+        scanner_display=backend == "PromptDA" and bool(cache.get("scanner_geometry")),
+        ground_height=(-orientation.plane_offset_m if orientation is not None
+                       and orientation.status == "fitted" and orientation.plane_offset_m is not None else None),
         level_rotation=level_rotation,
         tuning=tuning,
         frame_sharpness=frame_sharpness,
@@ -330,6 +337,18 @@ def export_web_viewer_bundle(
     _attach_point_index_ranges(
         objects, sampled["instance_labels"], sampled["label_keys"]
     )
+    # A confirmed box covering two distinct products is retained in the
+    # matching evidence. It cannot supply a separately selectable product.
+    objects = {
+        gid: obj for gid, obj in objects.items()
+        if not obj["instances"] or any(not obs.get("compound_detection") for obs in obj["instances"])
+    }
+    if "orbit_display" in sampled:
+        matched = len(objects)
+        visible_gids = {sampled["label_keys"][i][0]
+                        for i in np.unique(sampled["instance_labels"]) if i >= 0}
+        objects = {gid: obj for gid, obj in objects.items() if gid in visible_gids}
+        sampled["orbit_display"].update(matched_objects=matched, visible_objects=len(objects))
     thumbnails = _generate_thumbnails(objects, source_images)
     manifest = {
         "schema_version": "3.0.0",
@@ -349,6 +368,8 @@ def export_web_viewer_bundle(
             ).reshape(-1)
         ],
     }
+    if "orbit_display" in sampled:
+        manifest["scene_scope"] = "orbit_display"
     if display_target is not None:
         footprint = sampled["display_footprint"]
         transform = manifest["world_to_view"]
@@ -690,6 +711,8 @@ def _sample_points(
     voxel_size: float,
     filter_config: PointCloudFilterConfig,
     adaptive_surfels: bool = False,
+    scanner_display: bool = False,
+    ground_height: float | None = None,
     level_rotation: tuple[np.ndarray, bool] | None = None,
     tuning: ViewerExportTuning | None = None,
     frame_sharpness: np.ndarray | None = None,
@@ -742,7 +765,9 @@ def _sample_points(
         # on the same depth plane. Multiple observations of one global ID share
         # a region; background has its own region.
         regions, gids = _product_regions(depth.shape, valid_indices, labels, label_keys)
-        if surface_sources is not None and (np.any(labels >= 0) or surface_video_frame_map is not None):
+        if surface_sources is not None and (
+            cache.get("scanner_geometry") or np.any(labels >= 0) or surface_video_frame_map is not None
+        ):
             repair = _repair_labeled_scene(
                 cache, (native_u, native_v, depth), display_intrinsic, regions, gids,
                 surface_sources, surface_video_frame_map, level_rotation,
@@ -833,6 +858,36 @@ def _sample_points(
         logger.info("Viewer product spill removed %d points", before - int(keep_filter.sum()))
     if repair is not None:
         keep_filter &= repair.keep.ravel()[valid_indices]
+    orbit_report = None
+    if adaptive_surfels and scanner_display and repair is not None:
+        from src.scanner_orbit_display import scanner_orbit_display_mask
+
+        rotation = level_rotation[0] if level_rotation[1] else np.eye(3)
+        crop = scanner_orbit_display_mask(cache["points"], regions, cache["extrinsic"], rotation, ground_height)
+        if crop is not None:
+            from src.scanner_free_space import filter_scanner_free_space
+
+            dense_keep, report = crop
+            before = int(keep_filter.sum())
+            dense_keep.ravel()[valid_indices] &= keep_filter
+            dense_keep &= valid.reshape(depth.shape)
+            after_crop = int(dense_keep.sum())
+            dense_keep, votes = filter_scanner_free_space(
+                cache["points"], depth, display_intrinsic, cache["extrinsic"], dense_keep,
+            )
+            if dense_keep.any():
+                from src.scanner_overhead import remove_detached_overhead
+
+                dense_keep, overhead = remove_detached_overhead(cache["points"], regions, dense_keep, rotation[1])
+                report["detached_overhead"] = overhead
+            visible = dense_keep.ravel()[valid_indices]
+            if np.any(visible & (labels >= 0)):
+                keep_filter = visible
+                orbit_report = report
+                report.update(input_points=before, cropped_points=after_crop,
+                              retained_points=int(visible.sum()), free_space=votes)
+                repair.report["orbit_display"] = report
+                logger.info("Scanner orbit display: %s", report)
     filtered_points = valid_points[keep_filter]
     if len(filtered_points) == 0:
         raise WebViewerExportError("DA3 point filtering removed every valid point")
@@ -855,14 +910,23 @@ def _sample_points(
         )
         keep_filter[kept[~own]] = False
         logger.info("Viewer single-owner removed %d/%d points in %.3f s", int((~own).sum()), len(kept), time.monotonic() - started)
+    original_labels = labels
     labels = labels[keep_filter]
     points = valid_points[keep_filter]
     confidence = flat_confidence[valid][keep_filter]
     colors = flat_colors[valid][keep_filter]
     protected = np.flatnonzero(labels >= 0)
     background = np.flatnonzero(labels < 0)
-    background_keep = _select_background_voxels(points, confidence, background, voxel_size)
     background_budget = MAX_BACKGROUND_POINTS
+    sweep = adaptive_surfels and repair is not None and repair.report.get("sweep_source_selection")
+    if ((sweep and sweep["removed_samples"]) or orbit_report is not None) and not early_background:
+        # Source selection has already removed coincident views. On a shelf the
+        # unlabelled gaps, bottle caps and price rails also need continuous RGB.
+        # Reuse unused product slots within the existing total transfer budget.
+        background_budget += max(0, MAX_PRODUCT_POINTS - len(protected))
+        background_keep = background
+    else:
+        background_keep = _select_background_voxels(points, confidence, background, voxel_size)
     sample_group = None
     if adaptive_surfels:
         filtered_indices = valid_indices[keep_filter]
@@ -895,6 +959,15 @@ def _sample_points(
         len(product_keep), len(protected), MAX_PRODUCT_POINTS, len(background_keep), background_budget,
     )
     points, colors, labels_final = points[keep], colors[keep], labels[keep]
+    source_indices = valid_indices[keep_filter][keep]
+    if sweep and sweep["removed_samples"]:
+        from src.surfel_label_transfer import transfer_visible_surfel_labels
+
+        labels_final, repair.report["surface_label_transfer"] = transfer_visible_surfel_labels(
+            points, source_indices, labels_final,
+            regions=regions, depth=depth, intrinsics=display_intrinsic, extrinsics=cache["extrinsic"],
+            valid_indices=valid_indices, original_labels=original_labels,
+        )
     normals = _estimate_scene_normals(points, cache["extrinsic"])
     order = np.argsort(labels_final, kind="stable")
     positions = np.ascontiguousarray(points[order], dtype="<f4")
@@ -910,10 +983,12 @@ def _sample_points(
         "label_keys": label_keys,
         "filtered_points": filtered_points,
         "level_rotation": level_rotation,
-        "source_indices": valid_indices[keep_filter][keep][order],
+        "source_indices": source_indices[order],
     }
     if display_footprint is not None:
         result["display_footprint"] = display_footprint
+    if orbit_report is not None:
+        result["orbit_display"] = orbit_report
     if repair is not None:
         result["surface_cache"] = cache
         result["surface_repair"] = repair.report
@@ -1000,6 +1075,7 @@ def _instance_labels_v2(
     }
     by_image: dict[int, list[tuple[int, list[float], int]]] = defaultdict(list)
     boxes_by_image: dict[int, dict[str, list[float]]] = defaultdict(dict)
+    compound_labels: set[int] = set()
     label_keys: list[tuple[str, int]] = []
     for global_id in sorted(objects, key=lambda gid: (0, int(gid)) if gid.isdecimal() else (1, gid)):
         for instance_index, instance in enumerate(objects[global_id]["instances"]):
@@ -1011,7 +1087,10 @@ def _instance_labels_v2(
             label_keys.append((global_id, instance_index))
             image_id = int(instance["image_id"])
             box = [float(value) for value in bbox]
-            boxes_by_image[image_id][global_id] = box
+            if instance.get("compound_detection"):
+                compound_labels.add(len(label_keys) - 1)
+            else:
+                boxes_by_image[image_id][global_id] = box
             by_image[image_id].append(
                 (
                     len(label_keys) - 1,
@@ -1071,7 +1150,13 @@ def _instance_labels_v2(
             for other in (frame - 1, frame + 1)
             if 0 <= other < frame_count
         ]
+        # Mask cache lookup above requires all original detector prompts. Only
+        # single-item observations may subsequently claim product surfaces.
+        instances = [row for row in instances if row[0] not in compound_labels]
         trimmed = _trim_nested_instance_masks(instances, masks, label_keys, nearby)
+        contents = nested_box_contents([
+            {"object_id": object_id, "bbox": bbox} for _label, bbox, object_id in instances
+        ])
         for label, bbox, object_id in instances:
             mask = trimmed.get(object_id, masks[object_id])
             if object_id in trimmed:
@@ -1083,7 +1168,12 @@ def _instance_labels_v2(
                 if _valid_bbox(crop_box):
                     gid, instance_index = label_keys[label]
                     objects[gid]["instances"][instance_index]["thumbnail_bbox"] = crop_box
-            grid[frame][mask & (grid[frame] < 0)] = label
+            unclaimed = mask & (grid[frame] < 0)
+            # A tray owns its exposed surface. Each separately observed item
+            # owns its own mask regardless of the order of the global IDs.
+            for child in contents.get(object_id, ()):
+                unclaimed &= ~trimmed.get(child, masks[child])
+            grid[frame][unclaimed] = label
     return grid.reshape(-1)[valid_indices], label_keys
 
 

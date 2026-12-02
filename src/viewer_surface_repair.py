@@ -198,6 +198,12 @@ def repair_viewer_surfaces(
                 "global_id": region_ids[group], "frame": int(image_ids[frame]),
                 "crease_xy": crease.tolist(), **metrics,
             })
+    scanner_report = cache.get("scanner_depth_alignment")
+    if scanner_report is None and cache.get("scanner_geometry") and len(d) > 1:
+        from src.scanner_depth_fusion import refine_scanner_depth
+
+        d, scanner_frames, scanner_report = refine_scanner_depth(cache["images"], d, k, e, image_ids)
+        corrected.update(scanner_frames)
     d, row_frames, row_report = regularize_row_fronts(
         d, k, e, regions, region_ids, image_ids, up,
     )
@@ -221,12 +227,19 @@ def repair_viewer_surfaces(
         points, geometry, k, e, regions, region_ids, image_ids, cache["images"],
         pairs, np.ones(depth.shape, dtype=bool),
     )
+    sweep = None
+    if cache.get("scanner_geometry"):
+        from src.shelf_sweep_ownership import select_sweep_sources
+
+        keep, sweep = select_sweep_sources(points, geometry[2], k, e, up, regions, keep)
     return RepairedSurfaces(points, e, geometry, keep, {
         "segments": segments,
         "track_breaks": [[int(image_ids[i]), int(image_ids[i + 1])]
                          for i in range(len(image_ids) - 1) if i not in pairs],
         "max_anchor_depth": anchor_limit,
         "creases": creases,
+        "scanner_depth_alignment": scanner_report or [],
+        "sweep_source_selection": sweep,
         "shelf_rows": row_report,
         "face_alignment": observations,
         "fusion": fusion,

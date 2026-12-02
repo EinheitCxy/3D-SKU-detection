@@ -50,7 +50,7 @@ def prepare_surfel_textures(cache, cache_path: Path, images_dir: Path, texture_e
     from src.web_viewer_export import _resolve_source_images
 
     if type(texture_edge) is not int or not 256 <= texture_edge <= 1920:
-        raise ValueError("surfel texture longest edge must be in [256, 1920] (1080p cap)")
+        raise ValueError("surfel texture longest edge must be in [256, 1920]")
     with np.load(cache_path, allow_pickle=False) as archive:
         intrinsic = archive["intrinsic"]
     n = cache["points"].shape[0]
@@ -67,7 +67,9 @@ def prepare_surfel_textures(cache, cache_path: Path, images_dir: Path, texture_e
         source_w, source_h = map(int, cache["source_image_sizes"][f])
         if image.size != (source_w, source_h):
             raise ValueError(f"Source image {image_id} dimensions differ from cache")
-        short_edge = min(texture_edge, 1080)
+        # Scanner stills are normally 4:3. Retain their native image detail
+        # up to the requested long edge for close inspection of bottle labels.
+        short_edge = texture_edge if cache.get("scanner_geometry") else min(texture_edge, 1080)
         bounds = (texture_edge, short_edge) if source_w >= source_h else (short_edge, texture_edge)
         image.thumbnail(bounds, Image.Resampling.LANCZOS)
         filename = f"surfel-texture-{f}.jpg"
