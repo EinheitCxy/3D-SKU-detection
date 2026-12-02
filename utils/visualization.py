@@ -369,7 +369,9 @@ def save_visualization_summary(
     correspondences: Dict[int, List[Dict]],
     config: SKUMatchingConfig,
     reference_image_idx: int,
-    filename: str = "matching_summary.txt"
+    filename: str = "matching_summary.txt",
+    *,
+    compound_ids=(),
 ) -> None:
     """保存匹配结果的文本摘要
     
@@ -387,6 +389,8 @@ def save_visualization_summary(
         with open(summary_path, 'w', encoding='utf-8') as f:
             f.write("SKU匹配结果日志\n")
             f.write(f"Reference image file ID: {reference_image_idx}\n")
+            for object_id in sorted(compound_ids):
+                f.write(f"Compound detection in image {reference_image_idx}: object {object_id}\n")
             f.write("=" * 50 + "\n\n")
             
             total_matches = 0
@@ -406,7 +410,11 @@ def save_visualization_summary(
                     matched_points = match.get('matched_points', 0)
                     total_points = match.get('total_points', 0)
                     
-                    f.write(f"Matched ref {ref_id} → target {target_id} (hit ratio: {ratio:.2f} {matched_points}/{total_points})\n")
+                    evidence = " [rgb_track]" if match.get("evidence") == "rgb_track" else ""
+                    f.write(
+                        f"Matched ref {ref_id} → target {target_id} "
+                        f"(hit ratio: {ratio:.2f} {matched_points}/{total_points}){evidence}\n"
+                    )
                 
                 # 写入分组信息（使用真实的参考图像索引）
                 f.write(f"Matching objects between reference image {reference_image_idx} and target image {target_idx}\n")

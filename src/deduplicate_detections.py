@@ -32,6 +32,9 @@ from typing import Dict, List, Tuple, Set
 # 添加父目录到路径以便导入utils
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import numpy as np
+
+from utils.scene_backend import is_scanner_cache
 from utils.detection_objects import flatten_detection_objects
 from utils.classification_aggregation import validate_classification
 
@@ -164,7 +167,7 @@ def save_merged_detections_with_gid(json_path: Path,
     logger.info(f"Saved merged detections with global_id to: {json_path} ({len(merged_output)} images)")
 
 
-def parse_all_matches(summary_root: Path) -> List[Dict]:
+def parse_all_matches(summary_root: Path, *, compound_detections: set[tuple[int, int]] | None = None) -> List[Dict]:
     """扫描 summary_root 下的所有参考目录，解析并返回完整的匹配列表。
 
     解析策略（鲁棒版）
@@ -198,7 +201,10 @@ def parse_all_matches(summary_root: Path) -> List[Dict]:
     if len(ref_indices) >= 2:
         allow_reverse_pairs.add((ref_indices[-1], ref_indices[0]))
 
-    re_match = re.compile(r"Matched ref\s+(\d+)\s*.*?target\s+(\d+)\s+\(hit ratio:\s+([\d.]+)\s+(\d+)/(\d+)\)")
+    re_match = re.compile(
+        r"Matched ref\s+(\d+)\s*.*?target\s+(\d+)\s+\(hit ratio:\s+([\d.]+)\s+(\d+)/(\d+)\)"
+        r"(?:\s+\[(rgb_track)\])?"
+    )
     re_found = re.compile(r"^Found\s+(\d+)\s+matches\s+in\s+image\s+(\d+)")
 
     for p, lines in sorted(summaries.items(), key=lambda item: item[0].name):
@@ -207,9 +213,15 @@ def parse_all_matches(summary_root: Path) -> List[Dict]:
         sf = p / "matching_summary.txt"
 
         # 缓存本文件中尚未分配 target 的匹配行
-        pending: List[Tuple[int, int, float, int, int]] = []  # (ref_id, target_id, hit_ratio, mp, tp)
+        pending: List[Tuple[int, int, float, int, int, str | None]] = []
 
         for line in lines:
+            if compound_detections is not None and line.startswith("Compound detection in image "):
+                marker = re.fullmatch(r"Compound detection in image (\d+): object (\d+)", line)
+                if marker:
+                    frame, oid = map(int, marker.groups())
+                    compound_detections.add((frame, oid))
+                continue
             group = re_group.search(line)
             if group:
                 ref_idx, group_target = map(int, group.groups())
@@ -217,7 +229,10 @@ def parse_all_matches(summary_root: Path) -> List[Dict]:
             m = re_match.search(line)
             if m:
                 try:
-                    pending.append((int(m.group(1)), int(m.group(2)), float(m.group(3)), int(m.group(4)), int(m.group(5))))
+                    ref_id, target_id, ratio, matched, total, evidence = m.groups()
+                    pending.append((
+                        int(ref_id), int(target_id), float(ratio), int(matched), int(total), evidence,
+                    ))
                 except (ValueError, IndexError):
                     continue
                 continue
@@ -245,8 +260,8 @@ def parse_all_matches(summary_root: Path) -> List[Dict]:
                 # 取最近的 n 条匹配行归属给该 target
                 block = pending[-n:]
                 pending = pending[:-n]
-                for ref_id, target_id, hit_ratio, mp, tp in block:
-                    matches_all.append({
+                for ref_id, target_id, hit_ratio, mp, tp, evidence in block:
+                    edge = {
                         'ref_idx': ref_idx,
                         'ref_id': ref_id,
                         'target_idx': tgt_idx,
@@ -254,7 +269,10 @@ def parse_all_matches(summary_root: Path) -> List[Dict]:
                         'hit_ratio': hit_ratio,
                         'matched_points': mp,
                         'total_points': tp,
-                    })
+                    }
+                    if evidence is not None:
+                        edge['evidence'] = evidence
+                    matches_all.append(edge)
 
         if pending:
             raise ValueError(f"{sf}: unmatched summary rows lack a target group")
@@ -359,7 +377,16 @@ def deduplicate_sequence(paths: DatasetPaths, output_root: Path | None = None,
     else:
         raise ValueError(f"未知算法类型 '{algorithm}'")
 
-    all_matches = parse_all_matches(summary_root)
+    compound_detections: set[tuple[int, int]] = set()
+    all_matches = parse_all_matches(summary_root, compound_detections=compound_detections)
+    if compound_detections:
+        # A multi-item observation cannot identify either individual, even on
+        # loop closure or when replaying old summaries alongside a marked one.
+        all_matches = [
+            edge for edge in all_matches
+            if (edge['ref_idx'], edge['ref_id']) not in compound_detections
+            and (edge['target_idx'], edge['target_id']) not in compound_detections
+        ]
 
     # 先读取检测文件编号，用于自动判断索引是否需要偏移
     indices = _list_numeric_detection_indices(paths.detections_dir)
@@ -428,6 +455,20 @@ def deduplicate_sequence(paths: DatasetPaths, output_root: Path | None = None,
         mapping = build_global_mapping(
             matches_for_gid, survivors_by_image, objects_by_image, indices
         )
+        if compound_detections:
+            for rows in mapping.values():
+                for row in rows:
+                    if (row["image_id"], row["object_id"]) in compound_detections:
+                        row["compound_detection"] = True
+                        row["removed"] = True
+        scanner_cache = match_base / f"{backend}_cache" / "predictions.npz"
+        if algorithm in ("3d_mapping", "3d") and backend in ("da3", "promptda") and scanner_cache.is_file():
+            with np.load(scanner_cache, allow_pickle=False) as cache:
+                use_texture = "images" in cache.files and is_scanner_cache(cache)
+            if use_texture:
+                from utils.scanner_gap_tracks import reconnect_scanner_tracks
+
+                mapping = reconnect_scanner_tracks(mapping, scanner_cache)
         _validate_global_mapping_for_publication(mapping)
         for entries in mapping.values():
             for entry in entries:
@@ -567,8 +608,12 @@ def build_global_mapping(
     - 保留: 每个组件中最早的观察标记为 removed=false，其余标记为 removed=true
     - 值: 每个全局ID下是多个子字典，包含 image_id、object_id、bbox 等原始信息
     """
-    # 按置信度降序：高置信边先合并，使连通分量锚定在强匹配上，避免弱错误边污染聚类
-    matches = sorted(matches, key=lambda m: float(m.get('hit_ratio', 0.0)), reverse=True)
+    # Keep verified RGB tracks ahead of geometry edges, including loop closure.
+    matches = sorted(
+        matches,
+        key=lambda m: (m.get('evidence') == 'rgb_track', float(m.get('hit_ratio', 0.0))),
+        reverse=True,
+    )
 
     # 并查集
     parent: Dict[Tuple[int, int], Tuple[int, int]] = {}
@@ -737,14 +782,14 @@ def add_global_id_to_jsons(
     json_strings: List[str] = []
 
     # 构建反向映射：{(image_id, object_id): (global_id, removed)}
-    reverse_mapping: Dict[Tuple[int, int], Tuple[int, bool]] = {}
+    reverse_mapping: Dict[Tuple[int, int], Tuple[int, bool, bool]] = {}
     for gid_str, entries in global_mapping.items():
         gid = int(gid_str)
         for entry in entries:
             img_id = entry['image_id']
             obj_id = entry['object_id']
             removed = entry.get('removed', False)
-            reverse_mapping[(img_id, obj_id)] = (gid, removed)
+            reverse_mapping[(img_id, obj_id)] = (gid, removed, entry.get("compound_detection") is True)
 
     for i in indices:
         src = detections_dir / f"{i}.json"
@@ -762,9 +807,11 @@ def add_global_id_to_jsons(
             # 从reverse_mapping获取global_id和removed状态
             mapping_info = reverse_mapping.get((i, idx))
             if mapping_info:
-                gid, removed = mapping_info
+                gid, removed, compound = mapping_info
                 obj_copy['global_id'] = gid
                 obj_copy['is_deduplicated'] = removed
+                if compound:
+                    obj_copy["compound_detection"] = True
             else:
                 obj_copy['global_id'] = None
                 obj_copy['is_deduplicated'] = False

@@ -15,6 +15,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from .config import SKUMatchingConfig
 from .data_utils import extract_bboxes_from_detections
 from .point_utils import generate_points_from_bboxes
+from .matching_box_roles import nested_box_roles
+from .scene_backend import is_scanner_cache
 from .geometry_3d import (
     sample_3d_points_from_non_overlap_regions,
     project_3d_to_2d,
@@ -420,6 +422,7 @@ def find_correspondences_3d_mapping(
                 "world_points_conf": torch.from_numpy(world_conf_np).to(device),
                 "extrinsic": torch.from_numpy(extr_np).to(device),
                 "intrinsic": torch.from_numpy(intr_np).to(device),
+                "scanner_texture": config.backend in ("da3", "promptda") and "images" in data.files and is_scanner_cache(data),
             }
             if config.backend in ("da3", "mapanything", "promptda"):
                 scene_data.update(
@@ -528,6 +531,20 @@ def find_correspondences_3d_mapping(
             'confidence': bbox_info['confidence']
         }
         
+    reference_roles = nested_box_roles(ref_bboxes) if scene_data.get("scanner_texture") else {}
+    scanner_evidence = None
+    if scene_data.get("scanner_texture"):
+        from .scanner_match_evidence import reconcile_scanner_candidates, scanner_match_evidence
+
+        frame_boxes = [
+            [{**box, "bbox": transform.map_bbox_to_final(box["bbox"])}
+             for box in extract_bboxes_from_detections([frame], 0, config)]
+            for frame, transform in zip(detections, transforms_info)
+        ]
+        scanner_evidence = scanner_match_evidence(cache_path, scene_data, desired_ids, frame_boxes)
+        for object_id in scanner_evidence[1][reference_image_idx]:
+            points_per_object[object_id]["compound_detection"] = True
+
     # 3. 对每个目标图像进行3D-2D投影匹配（添加唯一性约束和3D几何验证）
     target_set = None
     if target_indices is not None:
@@ -550,12 +567,20 @@ def find_correspondences_3d_mapping(
             for bbox in target_bboxes
         ]
 
+        target_roles = nested_box_roles(target_bboxes) if reference_roles else {}
+        targets_by_role = {
+            None: target_bboxes_vggt,
+            "item": [b for b in target_bboxes_vggt if target_roles.get(b['object_id']) != "group"],
+            "group": [b for b in target_bboxes_vggt if target_roles.get(b['object_id']) != "item"],
+        }
+
         # 存储所有候选匹配，用于后续优化选择
         candidate_matches = []
             
         # 对参考图像的每个检出框进行匹配
         for ref_bbox_info in ref_bboxes:
             ref_obj_id = ref_bbox_info['object_id']
+            eligible_targets = targets_by_role[reference_roles.get(ref_obj_id)]
                 
             # 从参考图像的检出框采样3D点（使用非重合区域）
             other_ref_bboxes = [other['bbox'] for other in ref_bboxes if other['object_id'] != ref_obj_id]
@@ -568,7 +593,7 @@ def find_correspondences_3d_mapping(
                         transform=ref_transform,
                         config=config,
                         mask_space="final",
-                        bbox_xyxy=ref_bbox_info['bbox'],
+                        bbox_xyxy=points_per_object[ref_obj_id]['bbox'],
                     )
                 else:
                     points_3d = sample_3d_points_from_non_overlap_regions(
@@ -605,11 +630,11 @@ def find_correspondences_3d_mapping(
             ranked_indices: Optional[List[int]] = None
             if len(projected_points) > 0 and (
                 logger.isEnabledFor(logging.DEBUG)
-                or len(target_bboxes_vggt) > config.max_3d_validation_candidates
+                or len(eligible_targets) > config.max_3d_validation_candidates
             ):
                 hit_counts, ranked_indices = rank_projected_bbox_hits(
                     projected_points,
-                    [bbox_info['bbox'] for bbox_info in target_bboxes_vggt],
+                    [bbox_info['bbox'] for bbox_info in eligible_targets],
                 )
 
             if logger.isEnabledFor(logging.DEBUG) and hit_counts is not None:
@@ -630,13 +655,13 @@ def find_correspondences_3d_mapping(
 
             # 性能优化：预筛选候选框，只对Top-K个最有希望的框进行昂贵的3D验证
             # 策略：先快速计算所有框的2D投影命中率，然后只对Top-K进行3D采样和验证
-            if len(target_bboxes_vggt) > config.max_3d_validation_candidates:
+            if len(eligible_targets) > config.max_3d_validation_candidates:
                 assert hit_counts is not None and ranked_indices is not None
                 top_indices = ranked_indices[:config.max_3d_validation_candidates]
-                top_candidates = [target_bboxes_vggt[index] for index in top_indices]
+                top_candidates = [eligible_targets[index] for index in top_indices]
 
                 logger.debug(
-                    f"3D预筛选: {len(target_bboxes_vggt)}个候选框 → {len(top_candidates)}个进入3D验证 "
+                    f"3D预筛选: {len(eligible_targets)}个候选框 → {len(top_candidates)}个进入3D验证 "
                     f"(Top-{len(top_candidates)}命中率: "
                     f"{[f'{hit_counts[index] / len(projected_points):.2f}' for index in top_indices]})"
                 )
@@ -644,7 +669,7 @@ def find_correspondences_3d_mapping(
                 target_bboxes_for_validation = top_candidates
                 validation_hit_counts = [hit_counts[index] for index in top_indices]
             else:
-                target_bboxes_for_validation = target_bboxes_vggt
+                target_bboxes_for_validation = eligible_targets
                 validation_hit_counts = hit_counts
             StageTimer.record("projection_postprocess", time.perf_counter() - _t_proj_post)
 
@@ -665,7 +690,15 @@ def find_correspondences_3d_mapping(
                 candidate_matches.append(best_match)
             
         # 应用唯一性约束：每个目标框只能匹配一个参考框
-        final_matches = apply_uniqueness_constraint(candidate_matches)
+        if scanner_evidence is not None:
+            votes, compound = scanner_evidence
+            adjacent_votes = votes.get(reference_image_idx, {}) if target_img_idx == reference_image_idx + 1 else {}
+            final_matches = reconcile_scanner_candidates(
+                candidate_matches, adjacent_votes, compound[reference_image_idx], compound[target_img_idx],
+                {b["object_id"]: b for b in target_bboxes_vggt},
+            )
+        else:
+            final_matches = apply_uniqueness_constraint(candidate_matches)
             
         if final_matches:
             matched_objects = []
@@ -683,8 +716,11 @@ def find_correspondences_3d_mapping(
                     'total_points': match['total_points'],
                     'confidence': target_bbox_info['confidence'],
                     # 新增3D验证信息
-                    '3d_distance': match.get('3d_distance', 0.0),
                 }
+                if match.get('evidence') == 'rgb_track':
+                    match_result['evidence'] = 'rgb_track'
+                else:
+                    match_result['3d_distance'] = match.get('3d_distance', 0.0)
                     
                 matched_objects.append(match_result)
                 

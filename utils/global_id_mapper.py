@@ -27,12 +27,14 @@ class InstanceInfo:
         bbox: List[float],
         removed: bool,
         classification: Dict[str, Any],
+        compound_detection: bool = False,
     ):
         self.image_id = image_id
         self.object_id = object_id
         self.bbox = bbox  # [x1, y1, x2, y2]
         self.removed = removed
         self.classification = validate_classification(classification)
+        self.compound_detection = compound_detection
 
     def __repr__(self) -> str:
         status = "removed" if self.removed else "active"
@@ -40,13 +42,16 @@ class InstanceInfo:
 
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式"""
-        return {
+        row = {
             "image_id": self.image_id,
             "object_id": self.object_id,
             "bbox": self.bbox,
             "removed": self.removed,
             "classification": deepcopy(self.classification),
         }
+        if self.compound_detection:
+            row["compound_detection"] = True
+        return row
 
 
 class GlobalIDMapper:
@@ -110,6 +115,7 @@ class GlobalIDMapper:
                     bbox=inst_dict['bbox'],
                     removed=inst_dict.get('removed', False),
                     classification=inst_dict.get('classification'),
+                    compound_detection=inst_dict.get("compound_detection") is True,
                 ))
             self.data[global_id_str] = instances
 

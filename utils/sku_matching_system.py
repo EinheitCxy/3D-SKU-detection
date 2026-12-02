@@ -412,10 +412,13 @@ class SKUMatchingSystem:
 
         # 始终保存可视化摘要（即使没有匹配结果）
         image_ids = [int(Path(path).stem) for path in image_paths]
+        compound_ids = [oid for oid, record in (points_per_object or {}).items()
+                        if record.get("compound_detection") is True]
         save_visualization_summary(
             {image_ids[index]: matches for index, matches in correspondences.items()},
             self.config,
             image_ids[reference_image_idx],
+            compound_ids=compound_ids,
         )
 
         # 保存JSON结果（如果启用）
