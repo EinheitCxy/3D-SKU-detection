@@ -230,9 +230,6 @@ def main(argv=None, model=None) -> None:
     model.eval()
     logger.info(f"[da3_runner] model loaded on {device} ({time.time()-t0:.1f}s)")
 
-    source_image_sha256 = np.asarray(
-        [_sha256_file(Path(path)) for path in paths], dtype="<U64"
-    )
     t1 = time.time()
     prediction = model.inference(
         pil_images,
@@ -241,13 +238,27 @@ def main(argv=None, model=None) -> None:
         use_ray_pose=args.use_ray_pose,
     )
     logger.info(f"[da3_runner] inference done ({time.time()-t1:.1f}s)")
+    write_da3_cache(
+        prediction, paths, source_image_sizes, Path(args.output_npz),
+        model_path=args.model_path, process_res=args.process_res,
+        use_ray_pose=args.use_ray_pose, camera_source="predicted",
+    )
+    logger.info(f"[da3_runner] saved {args.output_npz} (total {time.time()-t0:.1f}s)")
 
+
+def write_da3_cache(
+    prediction, paths: list[str], source_image_sizes: list[tuple[int, int]],
+    output_path: Path, *, model_path: str,
+    process_res: int = DEFAULT_PROCESS_RES, use_ray_pose: bool = False,
+    camera_source: str = "external_or_unknown",
+) -> None:
+    """Publish the existing schema-v3 cache from a native DA3 prediction."""
     # 米制硬门：非 metric 模型（如 DA3-GIANT-1.1）输出的是相对尺度点云，
     # 看似米制实际不是，必须在此 fail-closed，不得写入缓存。
     is_metric = int(prediction.is_metric)
     if is_metric != 1:
         raise RuntimeError(
-            f"[da3_runner] model {args.model_path} returned is_metric={is_metric} "
+            f"[da3_runner] model {model_path} returned is_metric={is_metric} "
             "(expected 1); refusing to write a non-metric cache"
         )
     scale_factor = prediction.scale_factor
@@ -268,7 +279,6 @@ def main(argv=None, model=None) -> None:
         f"[da3_runner] output N={N} H={H} W={W} depth_range=[{depth.min():.2f},{depth.max():.2f}]"
     )
 
-    world_points = _depth_to_world_points(depth, intrinsics, extrinsics)  # (N,H,W,3)
     images_np = (
         np.asarray(proc_imgs, dtype=np.uint8)
         if proc_imgs is not None
@@ -276,8 +286,18 @@ def main(argv=None, model=None) -> None:
     )
     image_ids = _extract_image_ids(paths)
     image_ids_array = np.asarray(image_ids, dtype=np.int32)
+    scanner_fields = {}
+    if camera_source == "scanner":
+        from src.scanner_depth_fusion import scanner_depth_for_cache
+
+        depth, alignment = scanner_depth_for_cache(images_np, depth, intrinsics, extrinsics, image_ids_array)
+        scanner_fields["scanner_depth_alignment"] = alignment
+    world_points = _depth_to_world_points(depth, intrinsics, extrinsics)
     source_to_processed_affine = _source_to_processed_affines(
-        source_image_sizes, H, W, args.process_res
+        source_image_sizes, H, W, process_res
+    )
+    source_image_sha256 = np.asarray(
+        [_sha256_file(Path(path)) for path in paths], dtype="<U64"
     )
 
     # 帧对齐索引（对齐 pi3 schema：sorted_indices + id->frame 映射）
@@ -288,7 +308,7 @@ def main(argv=None, model=None) -> None:
     map_keys = np.array(list(id_to_frame_map.keys()), dtype=np.int32)
     map_values = np.array(list(id_to_frame_map.values()), dtype=np.int32)
 
-    out = Path(args.output_npz)
+    out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     # Passing a path ending in `.partial` makes NumPy append `.npz`; use a
     # file object so the parent can atomically rename this exact sibling path.
@@ -311,14 +331,14 @@ def main(argv=None, model=None) -> None:
             source_to_processed_affine=source_to_processed_affine,
             cache_schema_version=np.asarray(CACHE_SCHEMA_VERSION, dtype=np.int32),
             source_model=np.asarray(
-                args.model_path, dtype=f"<U{max(1, len(args.model_path))}"
+                model_path, dtype=f"<U{max(1, len(model_path))}"
             ),
             source_image_sha256=source_image_sha256,
             affine_convention=np.asarray(AFFINE_CONVENTION, dtype="<U15"),
-            preprocess_resolution=np.asarray(args.process_res, dtype=np.int32),
+            preprocess_resolution=np.asarray(process_res, dtype=np.int32),
             preprocess_method=np.asarray(PREPROCESS_METHOD, dtype="<U18"),
-            use_ray_pose=np.asarray(args.use_ray_pose, dtype=np.bool_),
-            camera_source=np.asarray("predicted"),
+            use_ray_pose=np.asarray(use_ray_pose, dtype=np.bool_),
+            camera_source=np.asarray(camera_source),
             is_metric=np.asarray(is_metric, dtype=np.int32),
             scale_factor=np.asarray(
                 scale_factor if scale_factor is not None else np.nan, dtype=np.float32
@@ -326,8 +346,8 @@ def main(argv=None, model=None) -> None:
             frame_alignment_sorted_indices=sorted_indices,
             frame_alignment_map_keys=map_keys,
             frame_alignment_map_values=map_values,
+            **scanner_fields,
         )
-    logger.info(f"[da3_runner] saved {out} (total {time.time()-t0:.1f}s)")
 
 
 def load_model(model_path: str, device: str):

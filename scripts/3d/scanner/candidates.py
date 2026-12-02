@@ -1,7 +1,8 @@
-"""The two selected Scanner reconstruction policies; no matching imports."""
+"""The two Scanner reconstruction policies and their model inputs."""
 
 from __future__ import annotations
 
+import os
 import random
 import sys
 from contextlib import nullcontext
@@ -15,6 +16,25 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_PROMPTDA_MAX_SIZE = 1008
 DEFAULT_PROMPTDA_PRECISION = "fp16"
 DEFAULT_PROMPTDA_BATCH_SIZE = 2
+
+
+def reconstruct_promptda_cache(images, sensor, source_images_dir, cache_path, *,
+                              model_path=None, promptda_repo=None):
+    """Infer Scanner depth and write the shared metric cache used by matching."""
+    import torch
+
+    from src.promptda_cache import write_promptda_cache
+
+    repo = Path(promptda_repo or os.environ.get("PROMPTDA_REPO") or REPO_ROOT / "PromptDA").expanduser()
+    checkpoint = Path(model_path or os.environ.get("PROMPTDA_MODEL_PATH") or
+                      repo / "checkpoints/vitl/model.ckpt").expanduser()
+    model = load_candidate("promptda", checkpoint, "cuda", repo)
+    try:
+        prediction = predict_candidate("promptda", model, images, sensor, "cuda")
+    finally:
+        del model
+        torch.cuda.empty_cache()
+    return write_promptda_cache(prediction, source_images_dir, cache_path)
 
 
 def normalize_prompt_depth(prompt_depth):

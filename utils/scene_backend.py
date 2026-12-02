@@ -22,6 +22,13 @@ SCENE_BACKENDS = {
 }
 
 
+def is_scanner_cache(cache) -> bool:
+    """Return whether the saved poses use the gravity-aligned Scanner world."""
+    if "camera_source" in cache:
+        return cache["camera_source"].item() == "scanner"
+    return "source_model" in cache and str(cache["source_model"].item()).startswith("promptda/")
+
+
 def get_scene_backend(backend: str) -> SceneBackend:
     """Require an explicitly supported metric-grid adapter; never relabel it."""
     if not isinstance(backend, str) or backend.lower() not in SCENE_BACKENDS:

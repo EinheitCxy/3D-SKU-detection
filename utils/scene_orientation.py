@@ -12,9 +12,12 @@ import tempfile
 
 import numpy as np
 
+from utils.scene_backend import is_scanner_cache
+
 logger = logging.getLogger(__name__)
 SCHEMA_VERSION = 1
 ALGORITHM_VERSION = "viewer-plane-v1"
+SCANNER_ALGORITHM_VERSION = "scanner-y-up-plane-v1"
 
 
 @dataclass(frozen=True)
@@ -34,7 +37,7 @@ _PLANE_MAX_BELOW_RATIO = 0.15
 
 
 def fit_scene_orientation(
-    valid_points: np.ndarray, extrinsic: np.ndarray
+    valid_points: np.ndarray, extrinsic: np.ndarray, *, world_y_up: bool = False
 ) -> SceneOrientation:
     """Fit a floor plane from unfiltered points and map it into viewer Y-up."""
     if len(valid_points) < 3:
@@ -60,7 +63,7 @@ def fit_scene_orientation(
     median_nn = float(np.median(pcd.compute_nearest_neighbor_distance()))
     distance_threshold = float(np.clip(median_nn * 3.0, 0.02, 0.15))
     min_inliers = _PLANE_MIN_INLIER_RATIO * len(subsample)
-    m_flip = np.diag([1.0, -1.0, -1.0, 1.0])
+    world_to_y_up = np.eye(3) if world_y_up else np.diag([1.0, -1.0, -1.0])
     remaining = pcd
     for _ in range(_PLANE_MAX_CANDIDATES):
         if len(remaining.points) < max(min_inliers, 3):
@@ -80,17 +83,18 @@ def fit_scene_orientation(
         if normal @ (camera_mean - subsample.mean(axis=0)) < 0:
             normal = -normal
             plane_d = -plane_d
-        tilt_deg = math.degrees(math.acos(max(-1.0, min(1.0, -normal[1]))))
+        canonical_normal = world_to_y_up @ normal
+        tilt_deg = math.degrees(math.acos(float(np.clip(canonical_normal[1], -1.0, 1.0))))
         below_ratio = float(np.mean(subsample @ normal + plane_d < -0.1))
         if (
             len(inliers) >= min_inliers
             and tilt_deg <= _PLANE_MAX_TILT_DEG
             and below_ratio <= _PLANE_MAX_BELOW_RATIO
         ):
-            r_level = _shortest_arc_to_y_up(m_flip[:3, :3] @ normal)
+            r_level = _shortest_arc_to_y_up(canonical_normal)
             return SceneOrientation(
                 "fitted",
-                (r_level @ m_flip)[:3, :3],
+                r_level[:3, :3] @ world_to_y_up,
                 normal,
                 float(plane_d),
                 {
@@ -104,7 +108,7 @@ def fit_scene_orientation(
         remaining = remaining.select_by_index(inliers, invert=True)
     return SceneOrientation(
         "not_found",
-        m_flip[:3, :3].copy(),
+        world_to_y_up,
         None,
         None,
         {
@@ -242,18 +246,20 @@ def get_scene_orientation(cache_path: Path) -> tuple[SceneOrientation, str]:
     before = _cache_identity(cache_path)
     sidecar = cache_path.parent / "scene_orientation.json"
     event = "computed"
-    if sidecar.exists():
-        result, data = _read_sidecar(sidecar)
-        if (
-            data["schema_version"] == SCHEMA_VERSION
-            and data["algorithm_version"] == ALGORITHM_VERSION
-            and data["cache_identity"] == before
-        ):
-            if _cache_identity(cache_path) != before:
-                raise ValueError("DA3 cache changed while loading scene orientation")
-            return result, "hit"
-        event = "stale_recomputed"
     with np.load(cache_path, allow_pickle=False) as cache:
+        scanner = is_scanner_cache(cache)
+        algorithm = SCANNER_ALGORITHM_VERSION if scanner else ALGORITHM_VERSION
+        if sidecar.exists():
+            result, data = _read_sidecar(sidecar)
+            if (
+                data["schema_version"] == SCHEMA_VERSION
+                and data["algorithm_version"] == algorithm
+                and data["cache_identity"] == before
+            ):
+                if _cache_identity(cache_path) != before:
+                    raise ValueError("DA3 cache changed while loading scene orientation")
+                return result, "hit"
+            event = "stale_recomputed"
         points = np.asarray(cache["world_points"], dtype=float)
         confidence = np.asarray(cache["world_points_conf"], dtype=float)
         extrinsic = np.asarray(cache["extrinsic"], dtype=float)
@@ -270,11 +276,12 @@ def get_scene_orientation(cache_path: Path) -> tuple[SceneOrientation, str]:
         & np.any(points != 0, axis=-1)
         & np.isfinite(confidence)
     )
-    result = fit_scene_orientation(points[valid], extrinsic)
+    result = (fit_scene_orientation(points[valid], extrinsic, world_y_up=True)
+              if scanner else fit_scene_orientation(points[valid], extrinsic))
     _validate_result(result)
     payload = {
         "schema_version": SCHEMA_VERSION,
-        "algorithm_version": ALGORITHM_VERSION,
+        "algorithm_version": algorithm,
         "cache_identity": before,
         "status": result.status,
         "rotation": result.rotation.tolist(),

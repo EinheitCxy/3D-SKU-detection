@@ -14,6 +14,7 @@ import numpy as np
 SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts/3d/scanner"
 sys.path.insert(0, str(SCRIPT_DIR))
 import prepare_bundle  # noqa: E402
+import rgbd_inputs  # noqa: E402
 import scanner_io  # noqa: E402
 
 
@@ -88,6 +89,33 @@ class ScannerBundleTests(unittest.TestCase):
         for record in self.manifest["frames"]:
             path = self.bundle / "frames" / f"{record['frame_id']:06d}" / "frame.json"
             path.write_text(json.dumps(record))
+
+    def test_pipeline_aligns_compact_sensor_files_and_poses_by_second(self):
+        for name in ("images", "depths", "confidences"):
+            (self.root / name).mkdir()
+        frames = {}
+        for second, confidence in [(10, 2), (2, 1)]:
+            pose = self.pose.copy()
+            pose[0, 3] = second
+            frames[str(second)] = {"extrinsics": pose.tolist()}
+            self.assertTrue(cv2.imwrite(str(self.root / "images" / f"{second}.jpg"), self.rgb[..., :3]))
+            depth = np.full((3, 4), second * 1000, dtype=np.uint16)
+            quality = np.full((3, 4), confidence, dtype=np.uint8)
+            self.assertTrue(cv2.imwrite(str(self.root / "depths" / f"{second:06d}.png"), depth))
+            self.assertTrue(cv2.imwrite(str(self.root / "confidences" / f"{second}.png"), quality))
+        cameras_path = self.root / "cameras.json"
+        cameras_path.write_text(json.dumps({"intrinsics": self.k.tolist(), "frames": frames}))
+        images, sensor, _ = rgbd_inputs.load_paths(
+            self.root / "images", self.root / "depths", self.root / "confidences", cameras_path
+        )
+        self.assertEqual([Path(image).name for image in images], ["2.jpg", "10.jpg"])
+        np.testing.assert_array_equal(sensor["frame_ids"], [2, 10])
+        np.testing.assert_array_equal(sensor["image_size"], [8, 6])
+        np.testing.assert_array_equal(sensor["intrinsics"], [self.k, self.k])
+        np.testing.assert_array_equal(sensor["lidar_depth"][:, 0, 0], [2.0, 10.0])
+        np.testing.assert_array_equal(sensor["lidar_confidence"][:, 0, 0], [1, 2])
+        np.testing.assert_array_equal(sensor["c2w"][:, 0, 3], [2, 10])
+        np.testing.assert_allclose(sensor["w2c"], np.linalg.inv(sensor["c2w"]))
 
     def test_direct_frames_preserve_pixels_units_cameras_and_gaps(self):
         output = self.root / "prepared"

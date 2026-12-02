@@ -1,37 +1,44 @@
 """Adapt the existing Scanner PromptDA prediction to a metric scene cache.
 
-This CPU-only boundary reuses the saved native depth, processed RGB and trusted
-Scanner cameras. It does not load a model, infer confidence or rescale geometry.
+This CPU-only boundary aligns the model's metric depth with visible RGB texture
+using fixed Scanner cameras before constructing the shared matching and Viewer grid.
 """
 
 from __future__ import annotations
 
 import argparse
 import hashlib
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
+from src.scanner_depth_fusion import scanner_depth_for_cache
 from utils.scene_backend import prepare_promptda_rgb, promptda_processed_size, resize_pixel_center_affine
 
 
 def convert_promptda_cache(
     prediction_path: Path, source_images_dir: Path, output_path: Path,
 ) -> dict[str, object]:
-    """Write schema-v3 geometry, preserving the prediction's declared RGB policy."""
-    prediction_path, source_images_dir, output_path = map(
-        Path, (prediction_path, source_images_dir, output_path),
-    )
+    """Convert a persisted CLI prediction through the shared in-memory writer."""
+    with np.load(prediction_path, allow_pickle=False) as prediction:
+        return write_promptda_cache(prediction, source_images_dir, output_path)
+
+
+def write_promptda_cache(
+    prediction: Mapping[str, np.ndarray], source_images_dir: Path, output_path: Path,
+) -> dict[str, object]:
+    """Write the final scene cache directly from model output; no raw NPZ roundtrip."""
+    source_images_dir, output_path = Path(source_images_dir), Path(output_path)
     fields = {"depth", "processed_images", "intrinsics", "extrinsics", "frame_ids", "is_metric"}
-    with np.load(prediction_path, allow_pickle=False) as archive:
-        if "conf" in archive.files or "scale_factor" in archive.files:
-            raise ValueError("Selected PromptDA prediction has no native conf/scale_factor; do not pass a DA3 prediction")
-        missing = fields - set(archive.files)
-        if missing:
-            raise ValueError(f"PromptDA prediction missing fields: {sorted(missing)}")
-        optional = {"preprocess_method", "preprocess_resolution", "network_image_sizes"} & set(archive.files)
-        prediction = {key: archive[key] for key in fields | optional}
+    if "conf" in prediction or "scale_factor" in prediction:
+        raise ValueError("Selected PromptDA prediction has no native conf/scale_factor; do not pass a DA3 prediction")
+    missing = fields - set(prediction)
+    if missing:
+        raise ValueError(f"PromptDA prediction missing fields: {sorted(missing)}")
+    optional = {"preprocess_method", "preprocess_resolution", "network_image_sizes"} & set(prediction)
+    prediction = {key: prediction[key] for key in fields | optional}
     method = prediction.get("preprocess_method", np.array("promptda_resize"))
     if (method.shape != () or method.dtype.kind != "U"
             or method.item() not in {"promptda_resize", "promptda_native_pad14"}):
@@ -101,6 +108,7 @@ def convert_promptda_cache(
         if resolution is not None and resolution.item() != source_resolution:
             raise ValueError("PromptDA native preprocess_resolution must equal the source image longest edge")
         resolution = source_resolution
+    depth, scanner_alignment = scanner_depth_for_cache(rgb, depth, intrinsic, extrinsic, frame_ids)
     y, x = np.indices((height, width), dtype=np.float32)
     pixels = np.stack((x, y, np.ones_like(x)), axis=-1)
     world_points = np.empty((count, height, width, 3), dtype=np.float32)
@@ -125,7 +133,8 @@ def convert_promptda_cache(
         preprocess_resolution=np.array(resolution, dtype=np.int64),
         preprocess_method=method.copy(),
         is_metric=np.array(1, dtype=np.int64), scale_factor=np.array(1., dtype=np.float64),
-        confidence_kind=np.array("validity"),
+        confidence_kind=np.array("validity"), camera_source=np.array("scanner"),
+        scanner_depth_alignment=scanner_alignment,
     )
     if "network_image_sizes" in prediction:
         network = prediction["network_image_sizes"]

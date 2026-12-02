@@ -25,6 +25,7 @@ from src.viewer_export_tuning import ViewerExportTuning
 from utils.da3_cache_validation import validate_affine_linear_parts
 from utils.global_id_mapper import GlobalIDMapper
 from utils.global_object_index import build_global_object_index
+from utils.scene_backend import is_scanner_cache
 from utils.scene_orientation import fit_scene_orientation, get_scene_orientation
 from utils.pointcloud_filter import (
     PointCloudFilterConfig, PreparedSceneFilter, filter_scene_points, prepare_scene_filter,
@@ -496,6 +497,9 @@ def _load_da3_cache(path: Path, *, backend: str = "DA3") -> dict[str, Any]:
                     "DA3 cache missing required fields: " + ", ".join(missing)
                 )
             cache = {field: loaded[field].copy() for field in _REQUIRED_CACHE_FIELDS}
+            scanner = is_scanner_cache(loaded)
+            scanner_alignment = (json.loads(loaded["scanner_depth_alignment"].item())
+                                 if "scanner_depth_alignment" in loaded else None)
             source = loaded["camera_source"] if "camera_source" in loaded.files else None
             predicted_poses = (
                 backend == "DA3" and source is not None
@@ -586,6 +590,8 @@ def _load_da3_cache(path: Path, *, backend: str = "DA3") -> dict[str, Any]:
         "affine": affine.astype(np.float64, copy=False),
         "extrinsic": extrinsic.astype(np.float64, copy=False),
         "predicted_poses": predicted_poses,
+        "scanner_geometry": scanner,
+        "scanner_depth_alignment": scanner_alignment,
         "source_image_sizes": sizes,
         "coordinate_unit": coordinate_unit,
     }

@@ -93,3 +93,19 @@ def test_fitted_tilted_plane_keeps_nonzero_offset():
     np.testing.assert_allclose(
         result.rotation @ result.normal_world, [0, 1, 0], atol=1e-6
     )
+
+
+def test_promptda_scanner_cache_fits_a_y_up_floor(tmp_path):
+    path = tmp_path / "predictions.npz"
+    x, z = np.meshgrid(np.linspace(0, 2, 21), np.linspace(1, 3, 21))
+    points = np.stack([x, np.full_like(x, -0.8), z], axis=-1)[None]
+    np.savez(path, world_points=points, world_points_conf=np.ones(points.shape[:-1]),
+             extrinsic=np.array([np.c_[np.eye(3), [0.0, -1.0, 0.0]]]),
+             source_model=np.array("promptda/vitl"))
+    result, event = orientation.get_scene_orientation(path)
+    assert event == "computed"
+    assert result.status == "fitted"
+    np.testing.assert_allclose(result.normal_world, [0, 1, 0], atol=1e-6)
+    np.testing.assert_allclose(result.rotation, np.eye(3), atol=1e-6)
+    assert result.plane_offset_m == pytest.approx(0.8)
+    assert orientation.get_scene_orientation(path)[1] == "hit"

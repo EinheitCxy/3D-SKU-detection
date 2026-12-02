@@ -257,8 +257,86 @@ def test_promptda_pipeline_missing_scene_cache_is_an_explicit_error(monkeypatch,
     app.match_backend, app.classifier_enabled = "promptda", False
     _write_enriched_detections(dataset)
     monkeypatch.setattr(app, "run_reconstruction", lambda *_a, **_k: pytest.fail("No reconstruction fallback"))
-    with pytest.raises(FileNotFoundError, match="src.promptda_cache"):
+    with pytest.raises(FileNotFoundError, match=r"Missing PromptDA scene cache.*depths, confidences, cameras.json"):
         app.run_complete_pipeline(str(dataset), "3d")
+
+
+@pytest.mark.parametrize("checkpoint_source", ["argument", "environment", "repository"])
+def test_promptda_pipeline_builds_one_cache_from_raw_scanner_input(monkeypatch, tmp_path, checkpoint_source):
+    from PIL import Image
+    import torch
+
+    monkeypatch.syspath_prepend(str(main.PROJECT_ROOT / "scripts/3d/scanner"))
+    import candidates
+
+    app, dataset = _pipeline_fixture(monkeypatch, tmp_path)
+    app.match_backend, app.classifier_enabled = "promptda", False
+    _write_enriched_detections(dataset)
+    image_dir = dataset / "images"
+    for directory in ("depths", "confidences"):
+        (dataset / directory).mkdir()
+    matrix = [[5, 0, 3.5], [0, 5, 2.5], [0, 0, 1]]
+    camera = {"intrinsics": matrix, "frames": {}}
+    for frame in [10, 2]:
+        pose = np.eye(4)
+        pose[0, 3] = frame / 10
+        camera["frames"][str(frame)] = {"extrinsics": pose.tolist()}
+        Image.fromarray(np.full((6, 8, 3), frame, np.uint8)).save(image_dir / f"{frame}.jpg")
+        Image.fromarray(np.full((3, 4), 1000 + frame, np.uint16)).save(dataset / "depths" / f"{frame}.png")
+        Image.fromarray(np.full((3, 4), 2, np.uint8)).save(dataset / "confidences" / f"{frame}.png")
+        (dataset / "detections_results" / f"{frame}.json").write_bytes(
+            (dataset / "detections_results/0.json").read_bytes())
+    (dataset / "detections_results/0.json").unlink()
+    (dataset / "cameras.json").write_text(json.dumps(camera))
+    cache_path = app.save_root / dataset.name / "promptda_cache/predictions.npz"
+    repo = tmp_path / "models"
+    monkeypatch.setenv("PROMPTDA_REPO", str(repo))
+    environment_model = tmp_path / "environment.ckpt"
+    if checkpoint_source == "repository":
+        monkeypatch.delenv("PROMPTDA_MODEL_PATH", raising=False)
+    else:
+        monkeypatch.setenv("PROMPTDA_MODEL_PATH", str(environment_model))
+    argument = str(tmp_path / "explicit.ckpt") if checkpoint_source == "argument" else None
+    expected_model = (Path(argument) if argument else environment_model
+                      if checkpoint_source == "environment" else repo / "checkpoints/vitl/model.ckpt")
+    calls = []
+
+    def load(name, checkpoint, device, checkout):
+        assert (name, checkpoint, device, checkout) == ("promptda", expected_model, "cuda", repo)
+        calls.append("load")
+        return object()
+
+    def predict(name, model, paths, sensor, device):
+        assert [Path(path).stem for path in paths] == ["2", "10"]
+        np.testing.assert_array_equal(sensor["w2c"][:, 0, 3], np.array([-.2, -1], np.float32))
+        np.testing.assert_allclose(sensor["lidar_depth"][:, 0, 0], [1.002, 1.01])
+        np.testing.assert_array_equal(sensor["lidar_confidence"][:, 0, 0], [2, 2])
+        calls.append("predict")
+        return dict(depth=np.full((2, 6, 8), 2.0, np.float32),
+                    processed_images=np.stack([np.asarray(Image.open(p).convert("RGB")) for p in paths]),
+                    intrinsics=sensor["intrinsics"], extrinsics=sensor["w2c"][:, :3],
+                    frame_ids=sensor["frame_ids"], is_metric=np.array(1),
+                    preprocess_method=np.array("promptda_resize"), preprocess_resolution=np.array(1008))
+
+    def match(*args, **kwargs):
+        assert kwargs["backend"] == "promptda"
+        with np.load(cache_path, allow_pickle=False) as cache:
+            np.testing.assert_array_equal(cache["image_ids"], [2, 10])
+            np.testing.assert_allclose(cache["extrinsic"][:, 0, 3], [-.2, -1])
+            assert cache["world_points"].shape == (2, 6, 8, 3)
+            assert cache["camera_source"].item() == "scanner"
+            assert "scanner_depth_alignment" in cache
+        calls.append("match")
+
+    monkeypatch.setattr(candidates, "load_candidate", load)
+    monkeypatch.setattr(candidates, "predict_candidate", predict)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: calls.append("release"))
+    monkeypatch.setattr(app, "run_sku_matching", match)
+    monkeypatch.setattr(app, "run_dedup_sequence", lambda *_a, **_kw: None)
+    app.run_complete_pipeline(str(dataset), "3d", model_path=argument)
+    app.run_complete_pipeline(str(dataset), "3d", model_path=argument)
+    assert calls == ["load", "predict", "release", "match", "match"]
+    assert list(tmp_path.rglob("*.npz")) == [cache_path]
 
 
 @pytest.mark.parametrize("mode", ["viewer-web", "ground-stack-area"])

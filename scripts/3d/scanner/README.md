@@ -40,6 +40,10 @@ uv run hf download depth-anything/prompt-depth-anything-vitl model.ckpt \
 
 ## 准备 Scanner 数据
 
+使用根目录的完整匹配 pipeline 时，数据集可以直接包含 `images/`、`depths/`、`confidences/`、`cameras.json` 和逐帧检测结果。RGB 保留 JPEG 或 PNG。相机的 `frames` 用秒数作为键，读取时按数值将 RGB 与两张传感器 PNG 配对。相机内外参可在 JSON 顶层共享，也可随帧提供。深度 PNG 以毫米编码，进入 PromptDA 时转换为米。
+
+完整 pipeline 通过 `PROMPTDA_REPO` 和 `PROMPTDA_MODEL_PATH` 选择本地源码与权重。例如，上面命令下载的文件对应 `PROMPTDA_REPO=runtime/PromptDA` 和 `PROMPTDA_MODEL_PATH=runtime/models/promptda/vitl/model.ckpt`。命令和产物见[完整匹配入口](../../../docs/promptda_integration.md)。
+
 项目采集 App 源码在 [sources/stray-scanner](../../../sources/stray-scanner/README.md)。
 新版本直接保存每秒一组的同步原图 RGB、原生 LiDAR/confidence、逐帧 K 和 OpenCV c2w，
 使用 [SKU RGB-D bundle v1](../../../sources/stray-scanner/docs/sku_bundle.md)。

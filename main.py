@@ -1075,16 +1075,10 @@ class SKUDetectionMain:
                     _check_geometry_refinement_report(output_dir, reusable)
                 elif match_backend in SCENE_BACKENDS:
                     expected_result = cache_dir / "predictions.npz"
-                    if not expected_result.is_file():
-                        raise FileNotFoundError(
-                            f"Missing {match_backend} scene cache: {expected_result}. "
-                            "Run the existing Scanner PromptDA reconstruction, then "
-                            "uv run python -m src.promptda_cache --prediction RAW_NPZ "
-                            "--source-images-dir DATASET/images --output CACHE_PATH."
-                        )
-                    with np.load(expected_result, allow_pickle=False) as cache:
-                        validate_scene_cache_metadata(cache, match_backend)
-                    reusable = True
+                    reusable = expected_result.is_file()
+                    if reusable:
+                        with np.load(expected_result, allow_pickle=False) as cache:
+                            validate_scene_cache_metadata(cache, match_backend)
                 else:
                     base_output = Path("reconstruction.glb")
                     if match_backend not in base_output.stem:
@@ -1098,6 +1092,29 @@ class SKUDetectionMain:
                     logger.info(
                         f"步骤1: 检测到可复用3D重建结果 {expected_result}，跳过3D重建"
                     )
+                    summary["reconstruction"] = True
+                elif match_backend == "promptda":
+                    cameras = dataset / "cameras.json"
+                    images_dir = dataset / "images"
+                    depths_dir = dataset / "depths"
+                    confidences_dir = dataset / "confidences"
+                    missing = [path.name for path in (images_dir, depths_dir, confidences_dir) if not path.is_dir()]
+                    if not cameras.is_file():
+                        missing.append(cameras.name)
+                    if missing:
+                        raise FileNotFoundError(
+                            f"Missing PromptDA scene cache {expected_result} and Scanner inputs "
+                            f"in {dataset}: {', '.join(missing)}"
+                        )
+                    scanner_tools = str(PROJECT_ROOT / "scripts/3d/scanner")
+                    if scanner_tools not in sys.path:
+                        sys.path.insert(0, scanner_tools)
+                    from candidates import reconstruct_promptda_cache
+                    from rgbd_inputs import load_paths
+
+                    logger.info("步骤1: 从 Scanner RGB、LiDAR 和相机参数重建 PromptDA 场景")
+                    image_paths, sensor, _ = load_paths(images_dir, depths_dir, confidences_dir, cameras)
+                    reconstruct_promptda_cache(image_paths, sensor, images_dir, expected_result, model_path=model_path)
                     summary["reconstruction"] = True
                 else:
                     logger.info(f"步骤1: 3D重建 (backend: {match_backend})")
