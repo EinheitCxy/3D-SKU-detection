@@ -28,6 +28,8 @@ import {
 } from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { createSurfelRenderer } from "./surfel-renderer";
+import { captureViewFit, scannerCaptureSide } from "./capture-view";
+export { captureSideDirection } from "./capture-view";
 import { createRenderLoop } from "./render-loop";
 import type { ViewerBundle } from "./bundle-loader";
 import type { ObjectIndex } from "./contracts";
@@ -161,7 +163,10 @@ export function horizontalPointAtNdc(camera: OrthographicCamera, x: number, y: n
 export function createViewerScene(
   container: HTMLElement,
   bundle: ViewerBundle,
-  { focusDisplay = false } = {},
+  { focusDisplay = false, captureSide = scannerCaptureSide(bundle),
+    limitSourceAngle = captureSide !== null || bundle.manifest.scene_scope === "orbit_display" }: {
+    focusDisplay?: boolean; captureSide?: Vector3 | null; limitSourceAngle?: boolean;
+  } = {},
 ): ViewerSceneController {
   const scene = new Scene();
   const background = new Color("#ffffff");
@@ -217,7 +222,7 @@ export function createViewerScene(
     new Uint8Array(bundle.pointCount).fill(1), 1,
   ).setUsage(DynamicDrawUsage);
   const surfels = bundle.surfels ? createSurfelRenderer(renderer, camera, bundle, worldGroup.matrix,
-    pointVisibilityAttribute) : null;
+    pointVisibilityAttribute, { limitSourceAngle }) : null;
   const bounds = bundle.manifest.display_bounds;
   const box = new Box3(
     new Vector3(bounds[0], bounds[1], bounds[2]),
@@ -398,7 +403,9 @@ export function createViewerScene(
     return (!displayOutlineOnly && renderMode === "points") || focusAnimation !== null;
   }
   renderLoop.request();
-  if (displayBounds) frameDisplay(false);
+  if (bundle.manifest.scene_scope === "orbit_display") setViewPreset("isometric", false);
+  else if (captureSide) setViewPreset("fit", false);
+  else if (displayBounds) frameDisplay(false);
   else setViewPreset(footprintOverlay === null ? "fit" : "isometric", false);
 
   return {
@@ -699,6 +706,12 @@ export function createViewerScene(
     const direction = viewPresetDirection(preset);
     const tanHalfFov = Math.tan((perspectiveCamera.fov * Math.PI) / 360);
     let distance = Math.max(sceneRadius / tanHalfFov * (preset === "top" ? 1.15 : 1.5), 1);
+    const fittedSide = captureSide ?? (bundle.manifest.scene_scope === "orbit_display" ? viewPresetDirection("fit") : null);
+    if (fittedSide && preset !== "top" && selectedGlobalIdForCamera === null) {
+      const fit = captureViewFit(fittedSide, preset, worldBox.getSize(new Vector3()), perspectiveCamera.fov, perspectiveCamera.aspect);
+      direction.copy(fit.direction);
+      distance = fit.distance;
+    }
     if (topBounds && footprint) {
       const size = topBounds.getSize(new Vector3());
       let [width, height] = [size.x, size.z];

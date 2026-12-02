@@ -1,5 +1,6 @@
 export const SAMPLE_TASK = 'video3';
 export const SAMPLE_SCENE = '/sample/scene.sfp';
+export const LIDAR_CATALOG = '/lidar-scenes/index.json';
 export const COS_BASE = typeof __DEMO_COS_BASE__ === 'string' && __DEMO_COS_BASE__
   ? __DEMO_COS_BASE__.replace(/\/$/, '')
   : '/global-id-mapping';
@@ -21,6 +22,11 @@ export function viewerUrl(taskID, pageHref) {
     url.searchParams.set('recognition_task_id', taskID);
   }
   return url.href;
+}
+
+export function lidarSceneUrl(id) {
+  if (typeof id !== 'string' || !/^[a-f0-9]{8}$/.test(id)) throw new Error('无效的 LiDAR 场景 ID');
+  return `/lidar-scenes/${id}.sfp`;
 }
 
 export function requestExample(taskID, route, exportGlb) {

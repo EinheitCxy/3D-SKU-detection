@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { DynamicDrawUsage, Matrix4, OrthographicCamera, ShaderMaterial, Uint8BufferAttribute } from "three";
-import { DEFAULT_SURFEL_SIZE, areaMeasurementAvailability, horizontalPointAtNdc, viewPresetDirection, createPoints, isPointClickRelease, selectionRangesForGlobalIds } from "../../modules/viewer_web/src/scene";
+import { DynamicDrawUsage, Matrix4, OrthographicCamera, PerspectiveCamera, ShaderMaterial, Uint8BufferAttribute, Vector3 } from "three";
+import { DEFAULT_SURFEL_SIZE, areaMeasurementAvailability, captureSideDirection, horizontalPointAtNdc, viewPresetDirection, createPoints, isPointClickRelease, selectionRangesForGlobalIds } from "../../modules/viewer_web/src/scene";
 import { surfelRadiusForSize } from "../../modules/viewer_web/src/surfel-renderer";
+import { captureViewFit, scannerCaptureSide } from "../../modules/viewer_web/src/capture-view";
 import { polygonArea } from "../../modules/viewer_web/src/area-measurement";
 import type { Manifest } from "../../modules/viewer_web/src/contracts";
 
@@ -55,6 +56,36 @@ it("separates front, top, and diagonal preset angles", () => {
   expect(top.toArray()).toEqual([0, 1, 0]);
   expect(iso.y).toBeCloseTo(Math.SQRT1_2);
   expect(iso.x).toBeCloseTo(iso.z);
+});
+
+it("frames a one-sided scan from the captured side and detects opposing coverage", () => {
+  const towardX = [[0, 0, -1, 0], [0, 1, 0, 0], [1, 0, 0, 0]];
+  const opposite = [[0, 0, 1, 0], [0, 1, 0, 0], [-1, 0, 0, 0]];
+  const transform = new Matrix4().makeTranslation(3, 7, 11).transpose().elements;
+  expect(captureSideDirection([towardX, towardX], transform)?.distanceTo(new Vector3(-1, 0, 0))).toBeLessThan(1e-7);
+  expect(captureSideDirection([towardX, opposite], transform)).toBeNull();
+  const surfels = { metadata: { frames: [{ extrinsic: towardX }, { extrinsic: towardX }] } };
+  const manifest = { backend: "PromptDA", world_to_view: transform };
+  expect(scannerCaptureSide({ surfels, manifest } as never)?.x).toBe(-1);
+  expect(scannerCaptureSide({ surfels, manifest: { ...manifest, backend: "DA3" } } as never)).toBeNull();
+  expect(scannerCaptureSide({ manifest } as never)).toBeNull();
+});
+
+it("fits the full shelf into portrait and landscape viewports from its photographed side", () => {
+  const side = new Vector3(-0.8, 0, 0.6);
+  const size = new Vector3(6, 2, 1);
+  for (const preset of ["fit", "isometric"] as const) for (const aspect of [0.6, 1.8]) {
+    const { direction, distance } = captureViewFit(side, preset, size, 50, aspect);
+    expect(direction.dot(side)).toBeGreaterThan(0.7);
+    const camera = new PerspectiveCamera(50, aspect, 0.01, 100);
+    camera.position.copy(direction).multiplyScalar(distance);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld();
+    for (const x of [-3, 3]) for (const y of [-1, 1]) for (const z of [-0.5, 0.5]) {
+      const ndc = new Vector3(x, y, z).project(camera);
+      expect(Math.max(Math.abs(ndc.x), Math.abs(ndc.y))).toBeLessThan(1);
+    }
+  }
 });
 
 describe("horizontal measurement coordinates", () => {

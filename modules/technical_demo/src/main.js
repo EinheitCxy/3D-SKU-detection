@@ -1,4 +1,4 @@
-import { SAMPLE_TASK, COS_BASE, ROUTES, viewerUrl, requestExample, stages } from './demo-model.js';
+import { SAMPLE_TASK, COS_BASE, LIDAR_CATALOG, lidarSceneUrl, ROUTES, viewerUrl, requestExample, stages } from './demo-model.js';
 import { createPipelineScene } from './pipeline-scene.js';
 
 const $ = id => document.getElementById(id);
@@ -13,6 +13,7 @@ const presentations = [
 let route = Object.hasOwn(ROUTES, params.get('route')) ? params.get('route') : 'promptda';
 let activeStage = 0, selectedFrame = 9;
 let taskID = params.get('taskID')?.trim() || SAMPLE_TASK;
+let activeLidar, lidarCatalogRequested = false;
 let sample, pipeline, viewerObserver, toastTimer;
 let viewerLoaded = false, viewerReady = false, pendingHighlight = false;
 let showingOutput = false, expanded = false, matched = false, objectOnly = true;
@@ -20,7 +21,8 @@ let showingOutput = false, expanded = false, matched = false, objectOnly = true;
 function updateSampleInfo() {
   const summary = sample ? `DA3 · ${sample.frames.length} 帧 · ${sample.objectCount} 对象` : '正在读取样例…';
   $('sample-summary').textContent = summary;
-  $('sample-info').textContent = taskID === SAMPLE_TASK ? summary : `任务 ${taskID}`;
+  $('sample-info').textContent = activeLidar ? `${activeLidar.label} · PromptDA · ${activeLidar.frames} 帧` :
+    taskID === SAMPLE_TASK ? summary : `任务 ${taskID}`;
 }
 
 function toast(message) {
@@ -64,6 +66,12 @@ function selectStage(index) {
   if (!Number.isInteger(index) || index < 0 || index >= 5) return;
   if (index !== 0) $('scan-video').pause();
   if (expanded && index !== 4) setExpanded(false);
+  if (index !== 4 && activeLidar) {
+    clearLidarSelection();
+    viewerLoaded = viewerReady = false;
+    viewerObserver?.disconnect();
+    $('viewer-frame').removeAttribute('src');
+  }
   activeStage = index;
   buttons.forEach((button, i) => {
     button.setAttribute('aria-selected', String(i === index)); button.tabIndex = i === index ? 0 : -1;
@@ -84,7 +92,10 @@ function selectStage(index) {
     catch (error) { $('webgl-error').hidden = false; $('webgl-error').textContent = `点云无法显示：${error.message}`; }
   }
   pipeline?.setStage(index);
-  if (index === 4 && !viewerLoaded) loadViewer();
+  if (index === 4) {
+    loadLidarCatalog();
+    if (!viewerLoaded) loadViewer();
+  }
   updateAddress();
 }
 $('previous').addEventListener('click', () => selectStage(activeStage - 1));
@@ -199,8 +210,50 @@ for (const [id, output] of [['input-tab', false], ['output-tab', true]]) $(id).a
   $('code-example').setAttribute('aria-labelledby', id); showCode();
 });
 let footprintLabel = '';
+function clearLidarSelection() {
+  if (!activeLidar) return;
+  activeLidar.input.checked = false;
+  activeLidar = undefined;
+}
+async function loadLidarCatalog() {
+  if (lidarCatalogRequested) return;
+  lidarCatalogRequested = true;
+  try {
+    const response = await fetch(LIDAR_CATALOG);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    const rows = data.scenes.map(scene => {
+      lidarSceneUrl(scene.id);
+      const row = document.createElement('label');
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.autocomplete = 'off';
+      const caption = document.createElement('span');
+      caption.textContent = scene.label;
+      const meta = document.createElement('small');
+      meta.textContent = `${scene.frames} 帧 · ${(scene.bytes / (1024 ** 2)).toFixed(1)} MiB`;
+      row.append(input, caption, meta);
+      input.addEventListener('change', () => {
+        const checked = input.checked;
+        clearLidarSelection();
+        if (checked) activeLidar = { ...scene, input };
+        pendingHighlight = false;
+        loadViewer();
+      });
+      return row;
+    });
+    $('lidar-options').replaceChildren(...rows);
+    if (rows.length) $('lidar-gallery').hidden = $('open-lidar').hidden = false;
+  } catch (error) {
+    lidarCatalogRequested = false;
+    if (error.message !== 'HTTP 404') toast(`LiDAR 场景列表读取失败：${error.message}`);
+  }
+}
 function loadViewer() {
-  let url; try { url = viewerUrl(taskID, location.href); } catch (error) { toast(error.message); return; }
+  let url;
+  try {
+    url = activeLidar ? `/viewer.html?lidar_scene=${activeLidar.id}` : viewerUrl(taskID, location.href);
+  } catch (error) { toast(error.message); return; }
   viewerLoaded = true; viewerReady = false;
   $('viewer-status').textContent = '正在加载场景…';
   $('highlight-example').disabled = $('draw-area').disabled = true;
@@ -217,7 +270,7 @@ $('viewer-frame').addEventListener('load', () => {
     const doc = $('viewer-frame').contentDocument;
     if (!doc) { $('viewer-status').textContent = '独立 Viewer · 加载状态见画面'; return; }
     const refresh = () => {
-      if (doc.querySelector('.load-error') || doc.title === 'Error response') $('viewer-status').textContent = '场景加载失败 · 请检查 taskID 与连接';
+      if (doc.querySelector('.load-error') || doc.title === 'Error response') $('viewer-status').textContent = '场景加载失败 · 请检查连接后重试';
       else if (doc.body.dataset.ready === 'true') $('viewer-status').textContent = '真实场景已载入 · 点击商品，或绘制面积';
       else $('viewer-status').textContent = doc.querySelector('.loading-message')?.textContent ?? '正在加载场景…';
     };
@@ -234,8 +287,8 @@ window.addEventListener('message', event => {
   if (event.origin !== location.origin || event.source !== $('viewer-frame').contentWindow || event.data?.source !== 'retail-demo-viewer') return;
   const { type, data } = event.data;
   if (type === 'ready') {
-    if (data.taskID !== taskID) return;
-    viewerReady = true; $('highlight-example').disabled = taskID !== SAMPLE_TASK;
+    if (data.taskID !== (activeLidar ? `lidar:${activeLidar.id}` : taskID)) return;
+    viewerReady = true; $('highlight-example').disabled = Boolean(activeLidar) || taskID !== SAMPLE_TASK;
     $('draw-area').disabled = data.measurement !== null; $('draw-area').title = data.measurement ?? '点两点测长度，闭合后计算面积和周长';
     footprintLabel = data.footprintLabel || (data.measurement ? '该场景不支持米制测量' : '水平测量');
     $('area-result').textContent = footprintLabel;
@@ -243,18 +296,19 @@ window.addEventListener('message', event => {
   }
   if (type === 'area') {
     $('area-result').textContent = data.label || (data.active ? `${data.vertices.length} 个顶点 · 点两点测长度` : footprintLabel);
-    $('highlight-example').disabled = data.active || taskID !== SAMPLE_TASK || !viewerReady;
+    $('highlight-example').disabled = Boolean(activeLidar) || data.active || taskID !== SAMPLE_TASK || !viewerReady;
   }
 });
 $('highlight-example').addEventListener('click', highlightExample);
 $('inspect-match').addEventListener('click', () => {
-  if (taskID !== SAMPLE_TASK) { taskID = SAMPLE_TASK; viewerLoaded = false; viewerReady = false; }
+  if (activeLidar || taskID !== SAMPLE_TASK) { clearLidarSelection(); taskID = SAMPLE_TASK; viewerLoaded = false; viewerReady = false; }
   pendingHighlight = true; selectStage(4);
   if (viewerReady) { highlightExample(); pendingHighlight = false; }
 });
 $('draw-area').addEventListener('click', () => sendViewer('measure'));
-$('task-form').addEventListener('submit', event => { event.preventDefault(); const value = $('taskID').value.trim(); if (!value) return; taskID = value; pendingHighlight = false; loadViewer(); });
-$('reset-sample').addEventListener('click', () => { taskID = SAMPLE_TASK; pendingHighlight = false; loadViewer(); });
+$('open-lidar').addEventListener('click', () => { selectStage(4); $('lidar-gallery').open = true; });
+$('task-form').addEventListener('submit', event => { event.preventDefault(); const value = $('taskID').value.trim(); if (!value) return; clearLidarSelection(); taskID = value; pendingHighlight = false; loadViewer(); });
+$('reset-sample').addEventListener('click', () => { clearLidarSelection(); taskID = SAMPLE_TASK; pendingHighlight = false; loadViewer(); });
 function setExpanded(value) {
   expanded = value; $('viewer').classList.toggle('expanded', value); document.body.classList.toggle('viewer-expanded', value);
   $('expand-viewer').textContent = value ? '返回 ✕' : '放大 ⤢'; $('expand-viewer').setAttribute('aria-pressed', String(value));
@@ -285,6 +339,7 @@ window.addEventListener('pagehide', () => { $('scan-video').pause(); viewerObser
 showCode();
 const initialStep = Number(params.get('step') || '1');
 selectStage(Number.isInteger(initialStep) && initialStep >= 1 && initialStep <= 5 ? initialStep - 1 : 0);
+loadLidarCatalog();
 fetch('/sample.json').then(async response => {
   if (!response.ok) throw new Error(`HTTP ${response.status}`);
   sample = await response.json(); renderMedia(sample);

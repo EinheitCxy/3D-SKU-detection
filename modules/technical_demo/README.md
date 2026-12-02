@@ -4,6 +4,8 @@
 每步切换主画面：真实视频、大图画廊、商品 3D 点、三帧匹配、最终 Viewer。
 Viewer 在第五步首次加载。技术说明、历史 profiling 和接口默认折叠。
 
+5180 各场景的视觉问题、同机位前后截图与上线记录见 [Viewer 改善报告](../../docs/work-journal/2026-12-02-viewer-quality/STATUS.md)。
+
 ## 启动
 
 在仓库根目录使用 Node.js 22、Python 3.11 和 `uv`。5180 首页构建时默认读取 `Output/technical-demo-5180/whole-display/CURRENT` 指向的整组陈列 Surfel generation。原始对照取自同级 `viewer/CURRENT`，缺少整组陈列发布指针时也使用这份原始样例。首次生成视频预览需要带 `libvpx` 的 FFmpeg，可用 `FFMPEG_BIN` 指定路径。
@@ -25,6 +27,16 @@ UV_NO_CACHE=1 uv run --offline --no-project --python /usr/bin/python3.11 \
 构建时可设置 `DEMO_COS_BASE` 指向场景存储。输入 Omnio taskID 时，Viewer 从 `<base>/<taskID>/scene.sfp` 读取该任务的场景。本地构建默认用同源 `/global-id-mapping`。
 `?viewer=<URL编码后的完整Viewer地址>` 可明确使用外部 Viewer；此时商品操作和面积以外部页面能力为准，
 Demo 的联动按钮保持禁用，避免假装控制另一个来源。HTTPS 页面要求 HTTPS Viewer。
+
+## LiDAR 场景
+
+从顶栏「LiDAR 场景」进入可视化，勾选一组扫描。页面先读取 `/lidar-scenes/index.json` 的场景名称、帧数和大小，勾选才请求该组 SFP。一次显示一组。取消勾选返回此前的样例或 Omnio 任务，离开可视化步骤也会卸载 LiDAR 场景。「拍摄机位」按原始 frame ID 列出相机位置，可在该机位查看三维纹理、旋转和点选商品。直达饮品货架中段可用 `/viewer.html?lidar_scene=33e44638&frame=5`。
+
+扫过货架正面且各帧朝向一致时，「全景」从拍摄侧取景，自动让整组货架适配画布。「斜视」以同一侧为基准。可以继续自由旋转，查看采集覆盖的范围。
+
+LiDAR 场景渲染时，Viewer 按当前视线限制可参与遮挡、贴图和拾取的 Surfel 来源，避免从另一侧拍到的面片盖住前景。转到缺少实拍覆盖的方向时，未覆盖区域会留空。
+
+`serve.py --lidar-scenes PATH` 指定已发布的 SFP 目录，默认 `Output/technical-demo-5180/lidar-scenes`。在该目录保存 `<八位小写十六进制ID>.sfp`，并以 `{"scenes":[{"id":"6e04b276","label":"纸品地堆","frames":35,"bytes":123456}]}` 的结构发布 `index.json`。先写完 SFP 再发布列表。目录由本机 5180 服务直接读取，更新列表无需重建前端。
 
 ## 三分钟展示路线
 

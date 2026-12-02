@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { SAMPLE_SCENE, SAMPLE_TASK, viewerUrl, requestExample, stages } from '../src/demo-model.js';
+import { SAMPLE_SCENE, SAMPLE_TASK, lidarSceneUrl, viewerUrl, requestExample, stages } from '../src/demo-model.js';
 
 test('Omnio taskID reaches the existing Viewer query without changing its value', () => {
   const id = 'task + /汉字?&';
@@ -38,4 +38,10 @@ test('the three request examples reflect backend routing and optional GLB', () =
   for (const route of ['promptda', 'calibrated', 'da3']) {
     for (const stage of stages(route)) assert.ok(stage.input && stage.output && stage.details.length === 3);
   }
+});
+
+test('LiDAR scene IDs resolve only to local SFP files', () => {
+  assert.equal(lidarSceneUrl('6e04b276'), '/lidar-scenes/6e04b276.sfp');
+  assert.throws(() => lidarSceneUrl('../secret'), /LiDAR/);
+  assert.throws(() => lidarSceneUrl('https://elsewhere.example/scene.sfp'), /LiDAR/);
 });

@@ -6,3 +6,6 @@
 .surface-review a:hover,.surface-review a:focus-visible{background:#edf8ff}
 .surface-review a[aria-current=page]{color:#fff;background:#087fb9;border-color:#087fb9}
 .surface-review-page .canvas-host{min-height:min(55vh,620px)}
+
+/* Keep adjacent bottles under the cursor when observations appear below the shelf. */
+.lidar-page .canvas-host { flex: none; height: 70dvh; }

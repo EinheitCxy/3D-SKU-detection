@@ -45,6 +45,12 @@ describe("minimal viewer contracts", () => {
     expect(validateManifest(validManifest).measurement).toBeUndefined();
   });
 
+  it("preserves the scope of an isolated orbit display when loading its package", () => {
+    expect(validateManifest({ ...validManifest, backend: "PromptDA", scene_scope: "orbit_display" }).scene_scope)
+      .toBe("orbit_display");
+    expect(validateManifest(validManifest).scene_scope).toBeUndefined();
+  });
+
   it("preserves the automatic display outline and keeps review areas unpublished", () => {
     const outline = [[0, 0], [2, 0], [2, 0.8], [0, 0.8]];
     const estimated = { status: "estimated", area_m2: 1.6, reason: null, outline_xz: outline, plane_y: -0.4 };

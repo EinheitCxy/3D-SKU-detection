@@ -1,8 +1,8 @@
 import {
   AddEquation, BufferAttribute, Camera, Color, CustomBlending, DoubleSide, DynamicDrawUsage, Float32BufferAttribute,
   DataTexture, FloatType, GLSL3, HalfFloatType, InstancedBufferAttribute, InstancedBufferGeometry,
-  Matrix3, Matrix4, Mesh, NearestFilter, NoBlending, OneFactor, OrthographicCamera, PlaneGeometry,
-  RGBAFormat, Scene, ShaderMaterial, UnsignedByteType, Vector2, Vector3, Vector4, WebGLRenderer, WebGLRenderTarget,
+  LinearMipmapLinearFilter, MathUtils, Matrix3, Matrix4, Mesh, NearestFilter, NoBlending, OneFactor, OrthographicCamera, PlaneGeometry,
+  RedFormat, RGBAFormat, Scene, ShaderMaterial, SRGBColorSpace, UnsignedByteType, Vector2, Vector3, Vector4, WebGLRenderer, WebGLRenderTarget,
 } from "three";
 import type { ViewerBundle } from "./bundle-loader";
 
@@ -18,6 +18,56 @@ export function surfelRadiusForSize(size: number): number {
 const MAX_NATIVE_STRETCH = 2.0;
 const MAX_FOOTPRINT_ASPECT = 4.0;
 const MAX_FINAL_DIAMETER_STEPS = 6.0;
+const MIN_SOURCE_VIEW_COSINE = 0.1;
+const MAX_SURFEL_RASTER_PIXELS = 3840 * 2160;
+
+export interface SurfelRendererMessages {
+  missingData: string;
+  floatBuffer: string;
+  textureSize: string;
+  arrayLayers: (limit: number) => string;
+  frameCount: (count: number) => string;
+}
+
+const defaultMessages: SurfelRendererMessages = {
+  missingData: "Surfel mode requires Surfel sidecar",
+  floatBuffer: "Surfel requires EXT_color_buffer_float",
+  textureSize: "Surfel textures exceed GPU texture limit",
+  arrayLayers: limit => `Surfel 纹理数组层数超过显卡限制 ${limit}`,
+  frameCount: count => `Surfel 帧数 ${count} 超过显卡相机纹理限制`,
+};
+
+export function surfelRasterScale(width: number, height: number, pixelRatio: number, maxSide: number): 1 | 2 {
+  return pixelRatio < 1.5 && 2 * Math.max(width, height) <= maxSide
+    && 4 * width * height <= MAX_SURFEL_RASTER_PIXELS ? 2 : 1;
+}
+
+interface CaptureCamera {
+  readonly center: Vector3;
+  readonly forward: Vector3;
+}
+
+// Scanner positions are in metres. A tie fades both reprojections back to the
+// owning texture, so crossing the bisector cannot switch full-contrast labels.
+export function nearbyCapturePhoto(cameras: readonly CaptureCamera[], eye: Vector3, direction: Vector3) {
+  let frame = -1, best = Infinity, second = Infinity, distance = 0, cosine = 0;
+  cameras.forEach((camera, i) => {
+    const d = eye.distanceTo(camera.center), alignment = direction.dot(camera.forward);
+    const angularSupport = MathUtils.smoothstep(alignment, 0.65, 0.94);
+    if (angularSupport === 0) return;
+    const score = (d + 0.03) / angularSupport;
+    if (score < best) {
+      second = best; best = score; frame = i; distance = d; cosine = alignment;
+    } else {
+      second = Math.min(second, score);
+    }
+  });
+  if (frame < 0 || distance >= 0.55) return null;
+  const margin = Number.isFinite(second) ? (second - best) / Math.max(0.04, second) : 1;
+  const weight = MathUtils.smoothstep(margin, 0, 0.5) * MathUtils.smoothstep(cosine, 0.65, 0.94)
+    * (1 - MathUtils.smoothstep(distance, 0.22, 0.55));
+  return weight > 0 ? { frame, distance, weight } : null;
+}
 
 // Three.js uses this marker to upload Uint16 bits as GL_HALF_FLOAT, not integers.
 class HalfFloatInstancedAttribute extends InstancedBufferAttribute {
@@ -31,7 +81,10 @@ in float aVisible; in float aSelected;
 uniform float uRadius; uniform float uPixelCenterOffset;
 uniform sampler2DArray uDepths; uniform vec2 uGrid;
 uniform sampler2D uCameras;
+uniform int uPass; uniform float uPhotoWeight; uniform mat4 uPhotoProjection;
+uniform bool uOrbitDisplay;
 out vec2 vDisk; out vec3 vWorld; out float vViewDepth;
+out vec3 vPhotoProjected;
 flat out int vFrame; flat out float vSlot;
 flat out float vVisible; flat out float vSelected; flat out float vTolerance;
 flat out vec4 vSourceBounds;
@@ -127,6 +180,8 @@ void main() {
   vec4 view = modelViewMatrix * vec4(p, 1.0);
   gl_Position = projectionMatrix * view;
   vDisk = position.xy; vWorld = p; vViewDepth = -view.z;
+  vPhotoProjected = vec3(0.0);
+  if ((uOrbitDisplay || uPass == 1) && uPhotoWeight > 0.0) vPhotoProjected = (uPhotoProjection * vec4(p, 1.0)).xyz;
   vFrame = int(aFrame); vSlot = aSlot;
   vVisible = aVisible; vSelected = aSelected;
   vTolerance = ${BLEND_DEPTH_ABSOLUTE_TOLERANCE} + ${BLEND_DEPTH_GRID_STEP_RATIO} * min(length(u), length(v));
@@ -136,18 +191,21 @@ void main() {
 const fragmentShader = /* glsl */ `
 precision highp sampler2DArray;
 uniform sampler2DArray uTextures; uniform sampler2DArray uDepths;
-uniform sampler2D uFront; uniform sampler2D uWinner; uniform vec2 uResolution; uniform vec2 uGrid;
+uniform sampler2D uFront; uniform sampler2D uWinner; uniform vec2 uGrid;
 uniform float uPixelCenterOffset;
 uniform sampler2D uCameras;
 uniform vec2 uTextureSize; uniform vec3 uCameraPosition;
 uniform bool uOrthographic; uniform vec3 uViewDirection;
-uniform int uPass; uniform bool uSourceSelection;
+uniform int uPass; uniform bool uSourceSelection; uniform bool uLimitSourceAngle;
+uniform int uPhotoFrame; uniform float uPhotoWeight; uniform float uPhotoDistance;
+uniform bool uOrbitDisplay;
+uniform mat3 uPhotoToSource; uniform vec4 uPhotoSizes;
 in vec2 vDisk; in vec3 vWorld; in float vViewDepth;
+in vec3 vPhotoProjected;
 flat in int vFrame; flat in float vSlot;
 flat in float vVisible; flat in float vSelected; flat in float vTolerance;
 flat in vec4 vSourceBounds;
 out vec4 outColor;
-vec3 srgbToLinear(vec3 c) { return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
 vec4 cameraTexel(int column, int frame) { return texelFetch(uCameras, ivec2(column, frame), 0); }
 mat4 cameraExtrinsic(int frame) {
   return mat4(cameraTexel(0, frame), cameraTexel(1, frame), cameraTexel(2, frame), cameraTexel(3, frame));
@@ -170,12 +228,39 @@ void main() {
   vec4 sizes = cameraTexel(13, vFrame);
   vec2 texturePixel = (source + 0.5) / sizes.xy * sizes.zw;
   vec2 textureDx = dFdx(texturePixel), textureDy = dFdy(texturePixel);
+  vec2 photoGrid = vec2(0.0), photoPixel = vec2(0.0), photoDx = vec2(0.0), photoDy = vec2(0.0);
+  if ((uOrbitDisplay || uPass == 1) && uPhotoWeight > 0.0) {
+    photoGrid = vPhotoProjected.xy / max(vPhotoProjected.z, 1e-6) - vec2(uPixelCenterOffset);
+    vec2 photoSource = (uPhotoToSource * vec3(photoGrid, 1.0)).xy;
+    photoPixel = (photoSource + 0.5) / uPhotoSizes.xy * uPhotoSizes.zw;
+    photoDx = dFdx(photoPixel); photoDy = dFdy(photoPixel);
+  }
   float aa = dot(textureDx, textureDx), ab = dot(textureDx, textureDy), bb = dot(textureDy, textureDy);
   float sigmaMin = sqrt(max(0.0, 0.5 * (aa + bb - length(vec2(aa - bb, 2.0 * ab)))));
   float resolution = clamp(sigmaMin, 0.0, 1.0);
   float radius2 = dot(vDisk, vDisk);
   if (vVisible < 0.5 || radius2 > 1.0) discard;
   if (sourceCamera.z <= 0.0) discard;
+  // Near a measured camera, a foreign surface in front of an uninterrupted
+  // observed surface is in free space. Apply to depth, colour and picking alike.
+  if (uOrbitDisplay && vFrame != uPhotoFrame && uPhotoWeight > 0.5 && vPhotoProjected.z > 0.0
+      && all(greaterThan(photoGrid, vec2(3.0))) && all(lessThan(photoGrid, uGrid - 4.0))) {
+    ivec3 p = ivec3(ivec2(floor(photoGrid + 0.5)), uPhotoFrame);
+    float nearest = texelFetch(uDepths, p, 0).r;
+    nearest = min(nearest, texelFetchOffset(uDepths, p, 0, ivec2( 3, 0)).r);
+    nearest = min(nearest, texelFetchOffset(uDepths, p, 0, ivec2(-3, 0)).r);
+    nearest = min(nearest, texelFetchOffset(uDepths, p, 0, ivec2(0,  3)).r);
+    nearest = min(nearest, texelFetchOffset(uDepths, p, 0, ivec2(0, -3)).r);
+    float slack = (0.045 + 0.02 * vPhotoProjected.z + uPhotoDistance) / (2.0 * uPhotoWeight - 1.0);
+    if (nearest - vPhotoProjected.z > slack) discard;
+  }
+  float viewAlignment = 0.0;
+  if (uLimitSourceAngle || uPass == 3) {
+    vec3 sourceRay = normalize(vWorld - cameraTexel(14, vFrame).xyz);
+    vec3 currentRay = uOrthographic ? uViewDirection : normalize(vWorld - uCameraPosition);
+    viewAlignment = dot(sourceRay, currentRay);
+    if (uLimitSourceAngle && viewAlignment < ${MIN_SOURCE_VIEW_COSINE.toFixed(1)}) discard;
+  }
   if (processed.x < vSourceBounds.x || processed.x > vSourceBounds.y
     || processed.y < vSourceBounds.z || processed.y > vSourceBounds.w) discard;
   if (any(lessThan(processed, vec2(0.0))) || any(greaterThan(processed, uGrid - 1.0))) discard;
@@ -192,10 +277,7 @@ void main() {
     if (front <= 0.0 || vViewDepth > front + vTolerance) discard;
   }
   if (uPass == 3) {
-    vec3 sourceRay = normalize(vWorld - cameraTexel(14, vFrame).xyz);
-    vec3 currentRay = uOrthographic ? uViewDirection : normalize(vWorld - uCameraPosition);
-    float alignment = max(0.0, dot(sourceRay, currentRay));
-    float quality = 0.85 * alignment + 0.15 * resolution;
+    float quality = 0.85 * max(0.0, viewAlignment) + 0.15 * resolution;
     // Quantize quality and prefer the lower frame index for exact ties so a
     // still camera has deterministic ownership without temporal hysteresis.
     float rank = floor(quality * 4095.0 + 0.5) * float(FRAME_COUNT) + float(FRAME_COUNT - vFrame);
@@ -209,30 +291,66 @@ void main() {
     outColor = vec4(float(id & 255u), float((id >> 8u) & 255u), float((id >> 16u) & 255u), 255.0) / 255.0;
     return;
   }
-  vec3 color = texture(uTextures, vec3(texturePixel / uTextureSize, float(vFrame))).rgb;
+  // Interpolated source UVs can change direction across a sloping surface.
+  // Supply their pre-discard gradients so minified label details are integrated
+  // over the visible pixel even at silhouettes and frame boundaries.
+  vec4 texel = textureGrad(uTextures, vec3(texturePixel / uTextureSize, float(vFrame)),
+    textureDx / uTextureSize, textureDy / uTextureSize);
+  // Source layers of different sizes share a transparent padded texture array.
+  vec3 color = texel.rgb / max(texel.a, 1e-6);
+  if (uPhotoWeight > 0.0 && vFrame != uPhotoFrame && vPhotoProjected.z > 0.0) {
+    vec2 margin = min(photoGrid, uGrid - 1.0 - photoGrid);
+    if (min(margin.x, margin.y) > 0.0 && all(greaterThanEqual(photoPixel, vec2(0.5)))
+      && all(lessThanEqual(photoPixel, uPhotoSizes.zw - 0.5))) {
+      float observed = texture(uDepths, vec3((photoGrid + 0.5) / uGrid, float(uPhotoFrame))).r;
+      float z = vPhotoProjected.z;
+      if (observed > 0.0) {
+        float support = 1.0 - smoothstep(0.005 + 0.008 * z, 0.012 + 0.018 * z, abs(observed - z));
+        // A small baseline relative to the surface depth bounds parallax even
+        // at oblique pixels; visually unsupported regions retain their source.
+        float nearView = 1.0 - smoothstep(0.015, 0.14, uPhotoDistance / z);
+        float weight = uPhotoWeight * support * nearView * smoothstep(0.0, 2.0, min(margin.x, margin.y));
+        if (weight > 0.0) {
+          vec4 photo = textureGrad(uTextures, vec3(photoPixel / uTextureSize, float(uPhotoFrame)),
+            photoDx / uTextureSize, photoDy / uTextureSize);
+          color = mix(color, photo.rgb / max(photo.a, 1e-6), weight);
+        }
+      }
+    }
+  }
   color = vSelected > 0.5 ? vec3(1.0, 0.0, 1.0) : color;
   float weight = exp(-2.0 * radius2);
-  outColor = vec4(srgbToLinear(color) * weight, weight);
+  outColor = vec4(color * weight, weight);
 }
 `;
 
 export function createSurfelRenderer(
   renderer: WebGLRenderer, camera: Camera, bundle: ViewerBundle, worldMatrix: Matrix4,
-  visibility: BufferAttribute,
+  visibility: BufferAttribute, { limitSourceAngle = false, messages = defaultMessages }: {
+    limitSourceAngle?: boolean; messages?: SurfelRendererMessages;
+  } = {},
 ) {
   const data = bundle.surfels;
-  if (!data) throw new Error("Surfel mode requires Surfel sidecar");
-  if (!renderer.extensions.has("EXT_color_buffer_float")) throw new Error("Surfel requires EXT_color_buffer_float");
-  if (Math.max(...data.textureSize) > renderer.capabilities.maxTextureSize) throw new Error("Surfel textures exceed GPU texture limit");
+  if (!data) throw new Error(messages.missingData);
+  if (!renderer.extensions.has("EXT_color_buffer_float")) throw new Error(messages.floatBuffer);
+  if (Math.max(...data.textureSize) > renderer.capabilities.maxTextureSize) throw new Error(messages.textureSize);
   const frameCount = data.metadata.frames.length;
   const gl = renderer.getContext() as WebGL2RenderingContext;
   const maxLayers = gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) as number;
   if (data.textures.image.depth > maxLayers || data.depths.image.depth > maxLayers) {
-    throw new Error(`Surfel 纹理数组层数超过显卡限制 ${maxLayers}`);
+    throw new Error(messages.arrayLayers(maxLayers));
   }
   if (frameCount > maxLayers || frameCount > renderer.capabilities.maxTextureSize) {
-    throw new Error(`Surfel 帧数 ${frameCount} 超过显卡相机纹理限制`);
+    throw new Error(messages.frameCount(frameCount));
   }
+  // Filter photographs at the screen footprint. Depths, ownership and point
+  // IDs stay nearest-sampled, including on oblique bottle and shelf edges.
+  data.textures.generateMipmaps = true;
+  data.textures.colorSpace = SRGBColorSpace;
+  data.textures.minFilter = LinearMipmapLinearFilter;
+  data.textures.anisotropy = Math.max(1, Math.min(8, renderer.capabilities.getMaxAnisotropy()));
+  data.textures.needsUpdate = true;
+  const maxRasterSide = Math.min(renderer.capabilities.maxTextureSize, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
   const geometry = new InstancedBufferGeometry();
   geometry.setAttribute("position", new Float32BufferAttribute([-1,-1,0, 1,-1,0, 1,1,0, -1,1,0], 3));
   geometry.setIndex([0,1,2,0,2,3]);
@@ -254,6 +372,13 @@ export function createSurfelRenderer(
     return new Matrix4().set(...[...e[0], ...e[1], ...e[2], 0,0,0,1] as Parameters<Matrix4["set"]>);
   });
   const mat3 = (values: number[][]) => new Matrix3().set(...values.flat() as Parameters<Matrix3["set"]>);
+  const capturePhotos = bundle.manifest.backend.toLowerCase() === "promptda" ? data.metadata.frames.map((frame, i) => ({
+    center: new Vector3().setFromMatrixPosition(new Matrix4().copy(frameMatrices[i]).invert()),
+    forward: new Vector3().fromArray(frame.extrinsic[2]).normalize(),
+    projection: new Matrix4().setFromMatrix3(mat3(frame.intrinsic)).multiply(frameMatrices[i]),
+    toSource: mat3(frame.processed_to_source),
+    sizes: new Vector4(...frame.source_size, ...frame.texture_size),
+  })) : [];
   const cameraData = new Float32Array(frameCount * 16 * 4);
   const writeMat3 = (offset: number, matrix: Matrix3) => {
     for (let column = 0; column < 3; column += 1) {
@@ -273,14 +398,18 @@ export function createSurfelRenderer(
   const cameras = new DataTexture(cameraData, 16, frameCount, RGBAFormat, FloatType);
   cameras.minFilter = NearestFilter; cameras.magFilter = NearestFilter; cameras.generateMipmaps = false; cameras.needsUpdate = true;
   const uniforms = {
+    uOrbitDisplay: { value: bundle.manifest.scene_scope === "orbit_display" },
     // Pi3X fits K to pixel centers x+0.5/y+0.5; depth arrays use integer indices.
     uPixelCenterOffset: { value: bundle.manifest.backend === "Pi3X" ? 0.5 : 0.0 },
     uTextures: { value: data.textures }, uDepths: { value: data.depths }, uFront: { value: null }, uWinner: { value: null },
-    uResolution: { value: new Vector2(1, 1) }, uGrid: { value: new Vector2(...data.metadata.grid_size) },
+    uGrid: { value: new Vector2(...data.metadata.grid_size) },
     uCameras: { value: cameras },
     uTextureSize: { value: new Vector2(...data.textureSize) },
     uCameraPosition: { value: new Vector3() }, uPass: { value: 0 }, uSourceSelection: { value: false },
+    uLimitSourceAngle: { value: limitSourceAngle },
     uOrthographic: { value: false }, uViewDirection: { value: new Vector3() },
+    uPhotoFrame: { value: 0 }, uPhotoWeight: { value: 0 }, uPhotoDistance: { value: 0 },
+    uPhotoProjection: { value: new Matrix4() }, uPhotoToSource: { value: new Matrix3() }, uPhotoSizes: { value: new Vector4(1, 1, 1, 1) },
     uRadius: { value: 1.05 },
   };
   const material = new ShaderMaterial({
@@ -290,18 +419,32 @@ export function createSurfelRenderer(
   const mesh = new Mesh(geometry, material);
   mesh.matrix.copy(worldMatrix); mesh.matrixAutoUpdate = false; mesh.frustumCulled = false;
   const scene = new Scene(); scene.add(mesh);
-  const front = new WebGLRenderTarget(1, 1, { type: FloatType, depthBuffer: true, minFilter: NearestFilter, magFilter: NearestFilter });
+  const front = new WebGLRenderTarget(1, 1, { format: RedFormat, type: FloatType, depthBuffer: true, minFilter: NearestFilter, magFilter: NearestFilter });
   const accumulation = new WebGLRenderTarget(1, 1, { type: HalfFloatType, depthBuffer: false, minFilter: NearestFilter, magFilter: NearestFilter });
   // R stores frame index + 1; its depth buffer retains the best local source quality.
-  const winner = new WebGLRenderTarget(1, 1, { type: FloatType, depthBuffer: true, minFilter: NearestFilter, magFilter: NearestFilter });
+  const winner = new WebGLRenderTarget(1, 1, { format: RedFormat, type: FloatType, depthBuffer: true, minFilter: NearestFilter, magFilter: NearestFilter });
   const ids = new WebGLRenderTarget(1, 1, { type: UnsignedByteType, depthBuffer: true, minFilter: NearestFilter, magFilter: NearestFilter });
   uniforms.uFront.value = front.texture as never;
   const outputMaterial = new ShaderMaterial({
-    uniforms: { uAccumulation: { value: accumulation.texture } },
+    uniforms: { uAccumulation: { value: accumulation.texture }, uSampleOffset: { value: new Vector2() } },
     vertexShader: "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }",
-    fragmentShader: `uniform sampler2D uAccumulation; varying vec2 vUv;
-      void main() { vec4 c = texture2D(uAccumulation, vUv);
-        gl_FragColor = vec4(c.a > 0.0 ? c.rgb / c.a : vec3(1.0), 1.0);
+    fragmentShader: `uniform sampler2D uAccumulation; uniform vec2 uSampleOffset; varying vec2 vUv;
+      vec3 resolveSample(vec2 uv) {
+        vec4 c = texture2D(uAccumulation, uv);
+        return c.a > 0.0 ? c.rgb / c.a : vec3(1.0);
+      }
+      void main() {
+        vec3 color;
+        if (uSampleOffset.x > 0.0) {
+          vec2 d = uSampleOffset;
+          // Normalize each visible surface before averaging subpixels. A
+          // single covered subpixel must not color the entire output pixel.
+          color = 0.25 * (resolveSample(vUv - d) + resolveSample(vUv + d)
+            + resolveSample(vUv + vec2(d.x, -d.y)) + resolveSample(vUv + vec2(-d.x, d.y)));
+        } else {
+          color = resolveSample(vUv);
+        }
+        gl_FragColor = vec4(color, 1.0);
         #include <colorspace_fragment>
       }`,
     depthTest: false, depthWrite: false, toneMapped: false,
@@ -321,6 +464,15 @@ export function createSurfelRenderer(
     uniforms.uCameraPosition.value.copy(cameraWorldPosition).applyMatrix4(inverseWorld);
     uniforms.uOrthographic.value = "isOrthographicCamera" in camera;
     camera.getWorldDirection(uniforms.uViewDirection.value).transformDirection(inverseWorld);
+    const photo = !uniforms.uOrthographic.value && capturePhotos.length
+      ? nearbyCapturePhoto(capturePhotos, uniforms.uCameraPosition.value, uniforms.uViewDirection.value) : null;
+    uniforms.uPhotoWeight.value = photo?.weight ?? 0;
+    if (photo) {
+      const frame = capturePhotos[photo.frame];
+      uniforms.uPhotoFrame.value = photo.frame; uniforms.uPhotoDistance.value = photo.distance;
+      uniforms.uPhotoProjection.value.copy(frame.projection); uniforms.uPhotoToSource.value.copy(frame.toSource);
+      uniforms.uPhotoSizes.value.copy(frame.sizes);
+    }
   };
   const renderPass = (pass: number, target: WebGLRenderTarget) => {
     uniforms.uPass.value = pass;
@@ -346,8 +498,10 @@ export function createSurfelRenderer(
       renderer.render(outputScene, outputCamera);
     },
     setSize(width: number, height: number) {
-      front.setSize(width, height); accumulation.setSize(width, height); winner.setSize(width, height); ids.setSize(width, height);
-      uniforms.uResolution.value.set(width, height);
+      const scale = surfelRasterScale(width, height, renderer.getPixelRatio(), maxRasterSide);
+      const w = scale * width, h = scale * height;
+      for (const target of [front, accumulation, winner, ids]) target.setSize(w, h);
+      outputMaterial.uniforms.uSampleOffset.value.set(scale === 2 ? 0.5 / w : 0, scale === 2 ? 0.5 / h : 0);
     },
     setRadius(size: number) { uniforms.uRadius.value = surfelRadiusForSize(size); },
     setSourceSelection(enabled: boolean) { uniforms.uSourceSelection.value = enabled; },

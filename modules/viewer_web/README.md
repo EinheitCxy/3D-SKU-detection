@@ -122,7 +122,9 @@ Pi3X 导出脚本读取 `personalcare_classification/CURRENT` 指向的完整分
 
 ## 深度约束 Surfel
 
-Surfel 使用已有 DA3 缓存和原图，为每个保留的点附加局部表面切向量及来源相机；浏览器在表面圆盘上逐片元采样原图，并按深度约束融合重叠圆盘。详细数据流、数组形状、shader 和交互说明见 [Surfel 集成说明](../../docs/surfel_implementation.md)。
+浏览器按深度融合 Surfel，用 mipmap 和各向异性过滤采样源照片。普通分辨率的画布在 GPU 尺寸和像素预算允许时，每个像素采用四个子样本平滑轮廓。[Surfel 集成说明](../../docs/surfel_implementation.md)
+
+对于 PromptDA 场景，镜头接近实拍机位时，Viewer 按该帧内外参将表面投回照片，用深度检查颜色是否对应同一表面。离开机位时，颜色平滑过渡到面片来源照片。单侧拍摄的货架默认从拍摄侧取景。导出器标为 `scene_scope: "orbit_display"` 的环拍地堆以斜视打开，着色、遮挡和商品点选共享同一套前景深度检查。
 
 ```bash
 uv run --no-sync python scripts/export_surfel_viewer.py \
@@ -145,7 +147,7 @@ npm --prefix modules/viewer_web run dev
 
 普通入口默认 `surfel`；同时导出并读取 `colors.u8.bin`，供原始点云切换使用。`render=surfel-rgb` 无效。Sidecar 仅支持 v2：U/V 和来源深度为 little-endian Float16，帧编号为 Uint8，支持 1..256 帧；GPU 保持半精度属性和深度纹理。旧 Surfel 数据需重新导出，静态部署需同时发布新前端和新数据。
 
-`--texture-edge` 默认为 1920，仅允许 256..1920；短边上限为 `min(texture-edge, 1080)`。横图最多 1920×1080、竖图最多 1080×1920，等比缩小、不放大小图，JPEG 质量 95。只调整导出纹理，不改变原图、深度网格或商品缩略图。混合横竖图的纹理阵列按最大宽高补齐，CPU/GPU 各持有 RGBA 数据，显存不等于 JPEG 文件大小。
+`--texture-edge` 默认为 1920，可设为 256 至 1920。Scanner 的 PromptDA 导出按长边等比缩小超限图片，1920×1440 的来源照片以原分辨率写入。其他重建还将短边限制在 1080。JPEG 质量为 95，使用 4:4:4 色度采样。推理深度网格与商品缩略图有各自的尺寸。混合横竖图的纹理阵列按最大宽高补齐，GPU 为原图和 mipmap 分配显存。
 
 点大小默认值为滑块最大值 0.07；Surfel 初始覆盖半径为 2 个源网格像素（现有上限），不改变中心点几何。商品选择通过独立标记显示紫色；取消选择恢复纹理颜色。GPU 拾取与颜色渲染使用相同的圆盘、来源图有效域和来源深度检查，再通过原有 `point_ranges` 找到全局id。Focus 和批量高亮保留原有接口。
 

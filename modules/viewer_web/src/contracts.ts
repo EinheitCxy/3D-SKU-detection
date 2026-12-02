@@ -9,6 +9,7 @@ export interface Manifest {
   readonly dataset_name: string;
   readonly backend: string;
   readonly frame_count: number;
+  readonly scene_scope?: "orbit_display";
   readonly display_bounds: readonly [number, number, number, number, number, number];
   readonly world_to_view: readonly number[];
   readonly measurement?: MeasurementMetadata;
@@ -95,6 +96,7 @@ export function validateManifest(value: unknown): Manifest {
     dataset_name: datasetName,
     backend,
     frame_count: frameCount,
+    ...(record.scene_scope === "orbit_display" ? { scene_scope: "orbit_display" as const } : {}),
     display_bounds: displayBounds,
     world_to_view: worldToView,
     ...(measurement === undefined ? {} : { measurement }),

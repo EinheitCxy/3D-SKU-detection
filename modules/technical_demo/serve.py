@@ -17,14 +17,16 @@ REPORTS = {
     "/evidence/matching": REPO / "docs/profiling_breakdown.md",
 }
 STATIC = {"/", "/index.html", "/main.js", "/style.css", "/viewer.html", "/viewer.js", "/viewer-embed.css", "/sample.json"}
+LIDAR_SCENES = REPO / "Output/technical-demo-5180/lidar-scenes"
 SURFACE_VIEWS = {"/surface-review/", "/surface-review/original", "/surface-review/repaired"}
 SURFACE_ASSETS = {"/surface-review/scene.sfp", "/surface-review/original.sfp", "/surface-review/report.json"}
 
 
 class Handler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, dist: Path, sample: Path, **kwargs):
+    def __init__(self, *args, dist: Path, sample: Path, lidar_scenes: Path, **kwargs):
         self.dist = dist
         self.sample = sample
+        self.lidar_scenes = lidar_scenes
         super().__init__(*args, directory=str(dist), **kwargs)
 
     def resource(self):
@@ -43,6 +45,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self.dist / "scan-preview.webm"
         if path == "/sample/scene.sfp":
             return self.dist / "scene.sfp"
+        if re.fullmatch(r"/lidar-scenes/(?:index\.json|[a-f0-9]{8}\.sfp)", path):
+            return self.lidar_scenes / path.removeprefix("/lidar-scenes/")
         if re.fullmatch(r"/frames/frame-(?:[01][0-9]|2[0-8])\.jpg", path):
             return self.dist / path[1:]
         if re.fullmatch(r"/sample/(?:surfel-texture-\d+|thumbs/\d+_\d+)\.jpg", path):
@@ -109,6 +113,7 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5180)
     parser.add_argument("--dist", type=Path, default=ROOT / "dist", help="Built Demo directory")
+    parser.add_argument("--lidar-scenes", type=Path, default=LIDAR_SCENES, help="Published LiDAR catalog and SFP files")
     args = parser.parse_args()
     dist = args.dist.resolve()
     if not all((dist / name).is_file() for name in ("index.html", "scene.sfp", ".sample-generation")):
@@ -116,7 +121,7 @@ def main():
     sample = Path((dist / ".sample-generation").read_text(encoding="utf-8").strip())
     if not (sample / "manifest.json").is_file():
         parser.error("the Demo Viewer generation is missing")
-    server = ThreadingHTTPServer((args.host, args.port), partial(Handler, dist=dist, sample=sample))
+    server = ThreadingHTTPServer((args.host, args.port), partial(Handler, dist=dist, sample=sample, lidar_scenes=args.lidar_scenes.resolve()))
     print(f"Technical demo: http://{args.host}:{args.port}", flush=True)
     try:
         server.serve_forever()
