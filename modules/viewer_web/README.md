@@ -49,6 +49,8 @@ bash scripts/3d/pipeline/video_to_viewer.sh \
 
 ## 按识别任务下载
 
+Viewer 可以独立构建。场景包内的 SKU 主数据优先使用。需要外置主数据时，把 compact JSON 放到开发服务器的 `public/viewer-masterdata.json`，或由生产静态服务在同站点提供 `viewer-masterdata.json`。生产构建只输出前端代码，静态场景数据可另行挂载至 `/data/`。
+
 启动本地 Viewer 后直接打开：
 
 ```text

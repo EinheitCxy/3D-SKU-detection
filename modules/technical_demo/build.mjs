@@ -39,11 +39,6 @@ await build({
   outdir: dist,
   bundle: true, format: 'esm', target: 'chrome130', minify: true,
   nodePaths: [path.dirname(path.dirname(path.dirname(require.resolve('three'))))],
-  plugins: [{ name: 'masterdata-url', setup(build) {
-    build.onResolve({ filter: /masterdata\.json\?url$/ }, () => ({ path: 'masterdata', namespace: 'demo-url' }));
-    build.onLoad({ filter: /.*/, namespace: 'demo-url' }, () => ({ contents: 'export default "/viewer-masterdata.json"', loader: 'js' }));
-  } }],
-  define: { __DEMO_COS_BASE__: JSON.stringify(process.env.DEMO_COS_BASE ?? '') },
   logLevel: 'info',
 });
 await Promise.all(['index.html', 'viewer.html', 'style.css', 'viewer-embed.css'].map(name => copyFile(path.join(root, name), path.join(dist, name))));

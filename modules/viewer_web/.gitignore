@@ -7,3 +7,7 @@ public/*
 !public/data/
 !public/data/.gitkeep
 public/data/CURRENT
+
+# Optional deployment data used by scene packages without embedded master data.
+/masterdata.json
+/public/viewer-masterdata.json
