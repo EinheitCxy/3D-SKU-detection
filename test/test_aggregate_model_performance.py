@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import aggregate_model_performance as aggregate
+from perf import aggregate_model_performance as aggregate
 
 
 def test_aggregate_writes_a_da3_runtime_report(tmp_path: Path) -> None:

@@ -100,7 +100,7 @@ def test_dedup_files_agree_with_global_mapping_after_conflicting_edges(tmp_path)
 
 
 def test_accuracy_uses_source_reference_id_not_directory_slot(tmp_path):
-    from accuracy_annotation import AccuracyAnnotator
+    from src.accuracy_annotation import AccuracyAnnotator
     folder = tmp_path / '1'; folder.mkdir()
     summary = folder / 'matching_summary.txt'
     summary.write_text('Reference image file ID: 2\n'

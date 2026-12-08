@@ -29,7 +29,7 @@ def test_accuracy_all_uses_the_root_annotation_and_runtime_output() -> None:
         REPOSITORY_ROOT / "scripts/3d/evaluation/batch_accuracy_evaluation_all.sh"
     ).read_text()
 
-    assert 'ACCURACY_SCRIPT="$PROJECT_ROOT/accuracy_annotation.py"' in script
+    assert 'ACCURACY_SCRIPT="$PROJECT_ROOT/src/accuracy_annotation.py"' in script
     assert 'uv run python "$ACCURACY_SCRIPT"' in script
     assert '结果目录: $PROJECT_ROOT/Output/$FD/' in script
     assert '["da3"]="output_3dmapping_da3:accuracy_evaluation_da3:3D Mapping (DA3)"' in script

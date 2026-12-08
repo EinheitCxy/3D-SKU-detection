@@ -17,7 +17,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 FD="${1:-floor_display3}"  # 支持命令行参数，默认floor_display3
 BENCHMARK_CSV="$PROJECT_ROOT/imdata/picture_mapping_benchmark.csv"
-ACCURACY_SCRIPT="$PROJECT_ROOT/accuracy_annotation.py"
+ACCURACY_SCRIPT="$PROJECT_ROOT/src/accuracy_annotation.py"
 
 # 定义三种算法类型及其对应的目录
 declare -A ALGO_CONFIGS=(

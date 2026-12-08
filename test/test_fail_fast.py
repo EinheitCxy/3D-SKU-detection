@@ -136,13 +136,13 @@ def test_visualization_rejects_bad_detection_and_restores_argv(tmp_path):
 
 
 def test_accuracy_cli_preserves_missing_input_error(tmp_path, monkeypatch):
-    import accuracy_annotation
+    from src import accuracy_annotation
 
     monkeypatch.setattr(
         sys,
         "argv",
         [
-            "accuracy_annotation.py",
+            "src/accuracy_annotation.py",
             "--benchmark-csv",
             str(tmp_path / "missing.csv"),
             "--vggt-result",
@@ -154,7 +154,7 @@ def test_accuracy_cli_preserves_missing_input_error(tmp_path, monkeypatch):
 
 
 def test_accuracy_report_write_failure_propagates(tmp_path):
-    from accuracy_annotation import AccuracyAnnotator
+    from src.accuracy_annotation import AccuracyAnnotator
 
     annotator = AccuracyAnnotator()
     annotator.ground_truth = {"1_to_2": [{"reference_id": 0, "target_id": 0}]}
@@ -164,7 +164,7 @@ def test_accuracy_report_write_failure_propagates(tmp_path):
 
 
 def test_accuracy_rejects_missing_comparable_data(tmp_path):
-    from accuracy_annotation import AccuracyAnnotator
+    from src.accuracy_annotation import AccuracyAnnotator
 
     with pytest.raises(ValueError, match="可比较"):
         AccuracyAnnotator().generate_report(str(tmp_path / "report.txt"))
@@ -176,7 +176,7 @@ def test_accuracy_rejects_missing_comparable_data(tmp_path):
     "3D Mapping complete. Found correspondences in 0 images.\nFound 0 matches across 0 images\n",
 ])
 def test_accuracy_zero_predictions_are_valid(tmp_path, summary_text):
-    from accuracy_annotation import AccuracyAnnotator
+    from src.accuracy_annotation import AccuracyAnnotator
 
     reference = tmp_path / "0"
     reference.mkdir()

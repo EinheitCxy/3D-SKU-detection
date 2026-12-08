@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 BENCHMARK_CSV="$PROJECT_ROOT/imdata/picture_mapping_benchmark.csv"
-ACCURACY_SCRIPT="$PROJECT_ROOT/accuracy_annotation.py"
+ACCURACY_SCRIPT="$PROJECT_ROOT/src/accuracy_annotation.py"
 FD=""
 BACKEND="pt"
 SAVE_ROOT=""
