@@ -91,3 +91,18 @@ knowledge/
 sam31/assets/
 sam31/examples/
 sam31/test/
+
+# Local datasets, catalogs, exports, and dependency checkouts.
+/.venv
+/node_modules/
+/fd-videos/
+/imdata/*.mp4
+/sku-maindata.xlsx
+/stray-scanner.zip
+/sources/stray-scanner/
+/controllable-autoresearch-agent/
+
+# Runtime credentials stay outside source and build contexts.
+.env
+.env.*
+!.env.example

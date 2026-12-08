@@ -33,7 +33,7 @@ LiDAR 请求的四个列表须等长，并与 cameras.frames 数量相同，最�
 第三项对应第3秒。未启用下述身份关联时，调用方按此顺序提供数据。
 业务字段继续直接读取并转换，不增加相机刚体或 confidence 值域预校验。模型调度仍采用180帧上限。
 
-**图片内嵌身份是 optional，不增加必填 BSON 字段。** 新 App 在每张图片中保存
+**图片内嵌身份是 optional，不增加必填 BSON 字段。** 支持内嵌身份的客户端可在每张图片中保存
 `{"scan_id":"本次扫描UUID","frame_id":2}`，frame_id 为整数秒。
 JPEG 使用 EXIF ImageDescription（tag 270），值为 `scanner_frame:` 后接紧凑 JSON；
 PNG 使用 `tEXt`，keyword 为 `scanner_frame`，值为相同 JSON。元数据读取不解码像素。
@@ -172,12 +172,8 @@ SFP 的 JSON/数组使用无损 DEFLATE1，JPEG 保留原字节。上传/导出�
 JSON解析、索引、媒体解码、矩阵求逆和核心推理中的自然错误仍由 API 返回 HTTP 500 traceback；
 适配层不额外包装字段校验错误。核心算法的容量设置和内部检查保持现有行为。
 
-## App 文件
+## Scanner 文件
 
-LiDAR 新采集包含 `cameras.json`、`images/`、`depths/`、`confidences/`；无 LiDAR 只需前两项。不保存或导出 config.json。
-文件名使用不补零的整数秒：`images/0.jpg`、`images/1.jpg`、`depths/1.png`、`confidences/1.png`。
-本地按文件名的数值与 cameras key 关联，已有补零文件仍可读取；Docker bytes 列表通过可选内嵌身份关联。
-新 App 在单次 JPEG 编码时写入身份，传感器 PNG 追加一个文本 chunk，不二次编码深度或 confidence。
-本地 capture_metadata.json / capture_frames.jsonl 仍保留采集诊断（含尺寸），不参与算法输入；
-尺寸一致性检查及 cameras.json 最后原子发布的完成语义保持。
-已有扫描中的 config.json 不读取、不删除。App 的系统分享 ZIP 可作文件搬运，算法接口不消费该 ZIP。
+路径入口使用 `cameras.json`、`images/`、`depths/` 和 `confidences/`。按整数秒关联文件和相机记录。RGB-only BSON 请求可以传 `images`、`skus` 和 `cameras`。
+
+仓库内 [iOS App](../stray-scanner/README.md) 保留已公开的 v1 采集格式。其 `frames/` 扫描作为[独立 Scanner 重建入口](../scripts/3d/scanner/README.md)的输入，Omnio 路径和 BSON 入口使用上面定义的独立字段。

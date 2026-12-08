@@ -65,9 +65,4 @@ offset 相对于 payload 开始。JSON 和二进制数组使用 zlib 包装的 D
 
 加载器检查文件头、成员范围、codec、解压长度和必需成员，再复用现有 Viewer 数据契约。压缩不改变预测深度、相机或渲染半径。该格式供本项目 Viewer 使用，不能交给 GLTFLoader。
 
-## 测量与限制
-
-[固定 29 帧场景对比](../reports/surfel-client-compare-20261116/README.md)中，交付大小由 113.20 MiB 降为 69.17 MiB，交付导出由 68.34s 降为 2.42s；本机首帧较慢，实时 GPU 绘制成本更高。这是已有 DA3 重建后的交付阶段测量，不是 PromptDA 推理或完整 HTTP 服务耗时。手机兼容性、峰值内存与持续交互仍需真机验证。
-
-2026-11-17的3714镜像为 `global-id-mapping:omnio-taskid-20261117`，BSON字段按Omnio使用`taskID`；5175中文和5178英文Viewer保持 `omnio-task-id-20261117`，通过`recognition_task_id`加载COS同目录的SFP。
-字段修正与部署见[当前报告](../reports/omnio-taskid-fix-20261117/README.md)。两个Viewer此前已通过任务入口下载、解析已有SFP并显示408个对象，见[任务入口记录](../reports/omnio-task-id-20261117/README.md)；真实上传和渲染见[交付记录](../reports/surfel-cos-optional-glb-20261117/README.md)。
+端到端与组件 profiling 的统计口径见[性能说明](profiling_breakdown.md)。运行和验收入口见 [Mapping 服务](../services/mapping/README.md)。

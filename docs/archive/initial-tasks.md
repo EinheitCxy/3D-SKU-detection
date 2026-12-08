@@ -11,6 +11,6 @@
 
 ## Reference
 
-- Current core usage: [README.md](README.md)
-- DA3/runtime contract: [docs/3d_core.md](docs/3d_core.md)
-- End-to-end evidence: [perf/runs/20260824T032553Z/FINAL_REPORT.md](perf/runs/20260824T032553Z/FINAL_REPORT.md)
+- Current core usage: [README.md](../../README.md)
+- DA3/runtime contract: [docs/3d_core.md](../3d_core.md)
+- End-to-end evidence: [perf/runs/20260824T032553Z/FINAL_REPORT.md](../../perf/runs/20260824T032553Z/FINAL_REPORT.md)

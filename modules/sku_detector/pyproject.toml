@@ -1,7 +1,7 @@
 [project]
 name = "3d-recognization"
 version = "0.1.0"
-description = "Add your description here"
+description = "RetailEye per-frame SKU detector"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

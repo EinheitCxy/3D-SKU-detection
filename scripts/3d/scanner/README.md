@@ -44,9 +44,9 @@ uv run hf download depth-anything/prompt-depth-anything-vitl model.ckpt \
 
 完整 pipeline 通过 `PROMPTDA_REPO` 和 `PROMPTDA_MODEL_PATH` 选择本地源码与权重。例如，上面命令下载的文件对应 `PROMPTDA_REPO=runtime/PromptDA` 和 `PROMPTDA_MODEL_PATH=runtime/models/promptda/vitl/model.ckpt`。命令和产物见[完整匹配入口](../../../docs/promptda_integration.md)。
 
-项目采集 App 源码在 [sources/stray-scanner](../../../sources/stray-scanner/README.md)。
+项目采集 App 源码在 [stray-scanner](../../../stray-scanner/README.md)。
 新版本直接保存每秒一组的同步原图 RGB、原生 LiDAR/confidence、逐帧 K 和 OpenCV c2w，
-使用 [SKU RGB-D bundle v1](../../../sources/stray-scanner/docs/sku_bundle.md)。
+使用 [SKU RGB-D bundle v1](../../../stray-scanner/docs/sku_bundle.md)。
 将导出的 ZIP 解压后，指向包含 scan_bundle.json 的 .rgbd 目录：
 
 ```bash
