@@ -15,6 +15,7 @@ from time import perf_counter
 from typing import Any, Dict, Optional, TypedDict
 
 from da3_defaults import DEFAULT_PROCESS_RES, PREPROCESS_METHOD, validate_batch_grid
+from utils.config import DEFAULT_MAX_IMAGES
 
 import colorlog
 import numpy as np
@@ -426,7 +427,7 @@ class SKUDetectionMain:
         algorithm: str = "point_tracking",
         *,
         reference_idx: int = 0,
-        max_images: int = 50,
+        max_images: int = DEFAULT_MAX_IMAGES,
         device: str = "cuda",
         save_json: bool = False,
         batch_all_refs: bool = True,
@@ -997,6 +998,7 @@ class SKUDetectionMain:
         sam3_mask_cache_root: Path | str | None = None,
         display_target_path: Path | None = None,
         video_frame_map: Path | None = None,
+        max_images: int = DEFAULT_MAX_IMAGES,
     ) -> Dict[str, bool]:
         """运行 SKU 计数流水线；无人工标注的服务请求可显式关闭准确率评估。"""
         from utils.scene_backend import SCENE_BACKENDS, get_scene_backend, validate_scene_cache_metadata
@@ -1021,6 +1023,12 @@ class SKUDetectionMain:
 
         if not self.validate_dataset(dataset_path):
             raise ValueError(f"数据集验证失败: {dataset_path}")
+        frame_count = sum(
+            path.stem.isdigit()
+            for path in (Path(dataset_path) / "detections_results").glob("*.json")
+        )
+        if max_images < 1 or frame_count > max_images:
+            raise ValueError(f"Full matching batch has {frame_count} frames with max_images={max_images}")
         summary["validation"] = True
 
         classifier_future: Future[StepResult] | None = None
@@ -1155,6 +1163,7 @@ class SKUDetectionMain:
             self.run_sku_matching(
                 dataset_path, algorithm, batch_all_refs=True, backend=match_backend,
                 quiet_outputs=quiet_outputs,
+                max_images=max_images,
                 **matching_options,
             )
             summary["matching"] = True
@@ -1466,7 +1475,7 @@ def main() -> None:
     parser.add_argument(
         "--max_images",
         type=int,
-        default=int(yaml_main.get("max_images", 50)),
+        default=int(yaml_main.get("max_images", DEFAULT_MAX_IMAGES)),
         help="最大处理图像数量",
     )
     parser.add_argument(
@@ -1669,6 +1678,7 @@ def main() -> None:
             args.dataset, args.algorithm, model_path=args.recon_model_path,
             quiet_outputs=args.quiet_outputs,
             sam3_mask_cache_root=args.sam3_mask_cache_root,
+            max_images=args.max_images,
             **surfel_options,
         )
     elif args.mode == "concise":

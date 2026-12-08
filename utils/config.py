@@ -9,6 +9,8 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_MAX_IMAGES = 180
+
 
 def get_optimal_device_config(verbose: bool = True):
     """

@@ -1,0 +1,4 @@
+*
+.env
+!Dockerfile.code-update
+!Dockerfile.code-update.dockerignore

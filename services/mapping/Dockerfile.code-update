@@ -1,0 +1,19 @@
+ARG BASE_IMAGE=global-id-mapping:omnio-taskid-20261117
+FROM ${BASE_IMAGE}
+
+RUN rm -rf /app/src /app/utils /app/__pycache__ /app/sam3 /app/sam31/sam3 /app/Depth-Anything-3/src /app/scripts/3d/scanner /app/PromptDA /app/services /app/api.py /app/processor.py /app/scanner_request.py /app/local.py /app/cos_upload.py
+COPY --from=app / /app/
+
+ENV PYTHONPATH=/app:/app/Depth-Anything-3/src:/app/sam31:/app/PromptDA \
+    HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    PROMPTDA_REPO=/app/PromptDA \
+    PROMPTDA_MODEL_PATH=/opt/models/promptda/model.ckpt
+
+RUN /app/.venv/bin/python -B -c \
+    "import bson, cv2, fastapi, numpy, qcloud_cos, torch, torchvision; from services.mapping.api import app; from src.surfel_delivery import export_scene_surfel; from huggingface_hub import hf_hub_download; from promptda.promptda import PromptDA; from xformers.ops import memory_efficient_attention, unbind, fmha, scaled_index_add, index_select_cat, SwiGLU" \
+    && test -f /app/sam31/checkpoints/sam3.1_multiplex.pt \
+    && test -f "$PROMPTDA_MODEL_PATH" \
+    && test -f "$DA3_MODEL_PATH/model.safetensors"
+
+CMD ["/app/.venv/bin/python", "-m", "uvicorn", "services.mapping.api:app", "--host", "0.0.0.0", "--port", "80", "--workers", "1"]

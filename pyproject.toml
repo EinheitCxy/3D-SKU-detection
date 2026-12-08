@@ -119,9 +119,12 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 find-links = ["docker/wheels"]
 
+[tool.setuptools]
+py-modules = ["main", "da3_defaults"]
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["src*", "utils*", "docker*"]
+include = ["src", "utils", "services", "services.mapping"]
 
 [tool.black]
 line-length = 88

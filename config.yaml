@@ -7,7 +7,7 @@ main:
   mode: "interactive"  # 运行模式: interactive(交互菜单)/pipeline(完整流水线)/concise(精简)/analyzer(聚类分析)/dedup(去重)/ground-stack-area(footprint面积)/reconstruct(3D重建)/viewer(3D可视化)
   algorithm: "3d"  # 匹配算法: point_tracking(点追踪，追踪特征点轨迹)/3d(3D投影，利用深度信息投影匹配)/both(两者对比)
   reference_idx: 0  # 参考图像索引(0-based)，其他图像与该图像进行匹配
-  max_images: 50  # 最大处理图像数，用于大数据集快速测试
+  max_images: 180  # 完整匹配的最大帧数
   device: "cuda"  # 计算设备: cuda(GPU加速)/cpu
   save_json: true  # 是否保存JSON格式匹配结果(correspondences.json)
   save_root: "Output"  # 输出根目录，结果保存到<save_root>/<dataset_name>/
